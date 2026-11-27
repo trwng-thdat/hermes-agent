@@ -147,7 +147,8 @@ _KIND_TOOL_VERBS = {
     "send": re.compile(r"(?:^|_)(?:send|post|publish|message|messages|mail|email|broadcasts?|reply)(?:_|$)", re.I),
     "create": re.compile(r"(?:^|_)(?:create|post|add|upsert|schedule|insert|put)(?:_|$)", re.I),
     "update": re.compile(
-        r"(?:^|_)(?:update|put|patch|post|assign|move|tags?|set|upsert|add|close|enable|disable)(?:_|$)", re.I
+        r"(?:^|_)(?:update|put|patch|post|assign|move|tags?|set|upsert|add|close|enable|disable|run|pause|resume)(?:_|$)",
+        re.I,
     ),
     "delete": re.compile(r"(?:^|_)(?:delete|remove|cancel)(?:_|$)", re.I),
 }

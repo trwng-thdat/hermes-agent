@@ -38,7 +38,12 @@ _HELPDESK_TOOL = re.compile(r"(?:^|_)helpdesk_", re.I)
 _HELPDESK_WRITE_TOOL = re.compile(
     r"(?:^|_)helpdesk_+(?:post|put|patch|delete|upsert|update|send|create|move|assign|add|publish|rollback)_", re.I
 )
-_WRITE_VERB = re.compile(r"(?:^|_)(?:create|update|delete|remove|send|schedule|cancel|add)(?:_|$)", re.I)
+_WRITE_VERB = re.compile(
+    r"(?:^|_)(?:create|update|delete|remove|send|schedule|cancel|add|enable|disable|pause|resume|set|run)(?:_|$)",
+    re.I,
+)
+# A read verb ahead of the first write verb names a read of that thing ("cron_read_run").
+_READ_VERB = re.compile(r"(?:^|_)(?:get|list|read|search|view)(?:_|$)", re.I)
 _MCP_PREFIX = re.compile(r"^mcp__(?P<server>.+?)__(?P<tool>.+)$")
 
 
@@ -56,7 +61,11 @@ def is_write_tool(name: str) -> bool:
     tool = normalize_tool_name(name)
     if _HELPDESK_TOOL.search(tool):
         return bool(_HELPDESK_WRITE_TOOL.search(tool))
-    return bool(_WRITE_VERB.search(tool))
+    write = _WRITE_VERB.search(tool)
+    if write is None:
+        return False
+    read = _READ_VERB.search(tool)
+    return read is None or write.start() < read.start()
 
 
 # --- result classification -----------------------------------------------------------------

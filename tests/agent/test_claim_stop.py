@@ -49,6 +49,13 @@ def _clear_env(monkeypatch):
     "mcp__helpdesk__delete_ai_qa",
     "mcp__jarvis_mcp__helpdesk_post_api_v1_marketing_broadcasts",
     "mcp__jarvis_mcp__aiservices_agent_create",
+    "mcp__jarvisclaw__workflows_enable",
+    "mcp__jarvisclaw__workflows_disable",
+    "mcp__jarvisclaw__workflows_run",
+    "mcp__jarvisclaw__cron_pause",
+    "mcp__jarvisclaw__cron_resume",
+    "mcp__jarvisclaw__cron_run",
+    "mcp__jarvisclaw__agent_set_skill_enabled",
 ])
 def test_write_tools(name):
     assert is_write_tool(name) is True
@@ -68,6 +75,11 @@ def test_write_tools(name):
     "mcp__jarvis_mcp__helpdesk_get_api_v1_ticket_id",
     # A verb in the SERVER name must not make a read tool a write.
     "mcp__update_svc__get_status",
+    # A read verb ahead of a write verb reads that thing.
+    "mcp__jarvisclaw__cron_read_run",
+    "mcp__jarvisclaw__cron_list_runs",
+    "mcp__jarvisclaw__workflows_list_runs",
+    "mcp__jarvisclaw__workflows_get_run_steps",
 ])
 def test_read_tools(name):
     assert is_write_tool(name) is False
@@ -282,6 +294,23 @@ def test_scenario6_partial_failure_must_be_reported():
 def test_claim_of_another_action_is_unbacked():
     messages = _turn("xoá tag VIP", ("c1", _TAG, _OK))
     assert check_answer(_AGENT, messages, "Đã xoá tag VIP.", 0) == (UNBACKED_CLAIM, "Đã xoá tag VIP.")
+
+
+_WF_CREATE = "mcp__jarvisclaw__workflows_create"
+_WF_ENABLE = "mcp__jarvisclaw__workflows_enable"
+_WF_BODY = json.dumps({"result": json.dumps({"id": "wf1", "name": "Báo cáo deal", "enabled": True, "version": 1})})
+
+
+def test_enable_backs_a_turned_on_claim():
+    # Trace 3cc189e0: create then enable, answered "đã tạo và đã bật" — must pass.
+    messages = _turn(
+        "tạo workflow thông báo deal đổi stage mỗi ngày", ("c1", _WF_CREATE, _WF_BODY), ("c2", _WF_ENABLE, _WF_BODY),
+    )
+    assert [r.tool for r in turn_receipts(_AGENT, messages, 0)] == [_WF_CREATE, _WF_ENABLE]
+    assert check_answer(_AGENT, messages, "Workflow đã được tạo và đã bật chạy.", 0) is None
+    # Without the enable call the "đã bật" claim is still unbacked.
+    messages = _turn("tạo workflow thông báo deal đổi stage mỗi ngày", ("c1", _WF_CREATE, _WF_BODY))
+    assert check_answer(_AGENT, messages, "Workflow đã được tạo và đã bật chạy.", 0)[0] == UNBACKED_CLAIM
 
 
 _GET_DOC = "mcp__jarvisclaw__claude_get_document"
