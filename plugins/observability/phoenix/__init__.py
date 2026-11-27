@@ -23,7 +23,8 @@ or ``HERMES_PHOENIX_ENDPOINT`` is unset. Env:
                               e.g. http://localhost:6006/v1/traces
     HERMES_PHOENIX_HEADERS    optional  comma-separated k=v export headers
                               (Phoenix Cloud: "api_key=...")
-    HERMES_PHOENIX_PROJECT_CHAT / _WIKI / _CRON   project-name overrides
+    HERMES_PHOENIX_PROJECT_CHAT / _WIKI / _CRON   project-name overrides; "off" stops
+                              tracing that flow (e.g. trace chat only)
     HERMES_PHOENIX_SERVICE_NAME   service.name resource attr (default hermes-agent)
     HERMES_PHOENIX_CAPTURE    metadata | sanitized (default) | full
     HERMES_PHOENIX_MAX_CHARS  max chars per captured field (default 12000)
@@ -260,6 +261,10 @@ _PROVIDER_LOCK = threading.Lock()
 _ATEXIT_REGISTERED = False
 
 
+# A project name that turns its flow's tracing off (HERMES_PHOENIX_PROJECT_CRON=off).
+_PROJECT_OFF = frozenset({"off", "none", "false", "0"})
+
+
 def _project_for(platform: str, session_id: str) -> str:
     """Map a turn's origin to one of the three Phoenix projects (env-overridable)."""
     p = (platform or "").strip().lower()
@@ -272,7 +277,10 @@ def _project_for(platform: str, session_id: str) -> str:
 
 def _tracer_for_project(project: str) -> Optional[Any]:
     """A cached tracer bound to ``project``'s own TracerProvider, or None when
-    the SDK/endpoint is unavailable. The first build per project is serialized."""
+    the SDK/endpoint is unavailable or the flow's project is turned "off". The
+    first build per project is serialized."""
+    if project.strip().lower() in _PROJECT_OFF:
+        return None
     sdk = _load_sdk()
     if sdk is None:
         return None

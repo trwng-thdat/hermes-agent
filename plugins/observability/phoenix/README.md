@@ -66,6 +66,8 @@ hermes chat -q "hello"               # then open http://localhost:6006 → proje
 HERMES_PHOENIX_PROJECT_CHAT=agent-chat   # rename the interactive-chat project
 HERMES_PHOENIX_PROJECT_WIKI=wiki         # rename the wiki-ingest project
 HERMES_PHOENIX_PROJECT_CRON=cron         # rename the cron project
+# Any of the three set to "off" stops tracing that flow, e.g. chat only:
+#   HERMES_PHOENIX_PROJECT_WIKI=off  HERMES_PHOENIX_PROJECT_CRON=off
 HERMES_PHOENIX_SERVICE_NAME=hermes-agent # service.name resource attribute
 HERMES_PHOENIX_HEADERS=api_key=...       # comma-separated k=v OTLP export headers
 HERMES_PHOENIX_CAPTURE=sanitized         # content capture mode (see below)
