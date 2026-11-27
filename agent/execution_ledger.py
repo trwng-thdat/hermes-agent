@@ -83,9 +83,11 @@ _UNCERTAIN_ERROR = re.compile(
 # A create/add refused because the target already exists: the desired state holds.
 _ALREADY_EXISTS = re.compile(r"đã tồn tại|already (?:exists?|assigned|added)|\bEXISTED\b", re.I)
 # Response keys that describe the call, not the record; never compared with request arguments.
+# A concurrency token (version, etag, revision) is sent as the version read and comes back bumped.
 _META_KEYS = frozenset({
     "status", "statuscode", "status_code", "code", "message", "success", "ok", "error", "errors",
     "id", "_id", "createdat", "updatedat", "created_at", "updated_at", "tenant_id", "tenantid", "user_id",
+    "version", "etag", "revision",
 })
 _MAX_COMPARED_CHARS = 120
 

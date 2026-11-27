@@ -78,6 +78,8 @@ def test_scenario5_postcondition_not_met():
     assert postcondition_mismatch({"content": "x" * 500}, {"content": "y" * 500}) is None
     # Keys the response does not echo cannot be checked.
     assert postcondition_mismatch({"customer_id": "c_456"}, {"data": {"customerID": "c_456"}}) is None
+    # The version read is sent for optimistic locking; a successful update returns it bumped.
+    assert postcondition_mismatch({"nodeId": "notify", "version": 1}, {"nodeId": "notify", "version": 2}) is None
 
 
 # --- ledger hooks --------------------------------------------------------------------------
