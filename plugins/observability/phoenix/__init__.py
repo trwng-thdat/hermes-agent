@@ -715,18 +715,36 @@ def _turn_name(user_text: str) -> str:
     return f"{_one_line(_redact(user_text), 70)}"
 
 
-def _profile_name() -> str:
+def _profile_home() -> Optional[Path]:
+    """The home of the profile this turn runs under. The TUI gateway (web chat) serves every
+    profile in one process and binds a turn to its profile with a context-local override, so
+    the HERMES_HOME env var alone would name the root home (/opt/data) for every agent."""
+    try:
+        from hermes_constants import get_hermes_home_override
+        override = get_hermes_home_override()
+        if override:
+            return Path(override)
+    except Exception:  # noqa: BLE001 - fall back to the env var
+        pass
     home = _env("HERMES_HOME")
-    return os.path.basename(home.rstrip("/\\")) if home else ""
+    return Path(home) if home else None
+
+
+def _profile_name() -> str:
+    home = _profile_home()
+    if home is None:
+        return ""
+    # Named profiles live in <root>/profiles/<name>; the root home itself is "default".
+    return home.name if home.parent.name == "profiles" else "default"
 
 
 def _agent_title() -> str:
     """The agent's display name (``profile.yaml`` ``display_name``), else the profile name."""
-    home = _env("HERMES_HOME")
-    if home:
+    home = _profile_home()
+    if home is not None:
         try:
             from hermes_cli.profiles import read_profile_meta
-            name = read_profile_meta(Path(home)).get("display_name") or ""
+            name = read_profile_meta(home).get("display_name") or ""
             if name:
                 return _one_line(name, 70)
         except Exception as exc:  # noqa: BLE001 - a title must never break tracing

@@ -176,12 +176,34 @@ def test_every_chat_platform_is_traced_when_none_is_listed(monkeypatch):
 
 
 def test_agent_title_falls_back_to_the_profile_name(monkeypatch, tmp_path):
-    profile = tmp_path / "094dc6d5"
-    profile.mkdir()
+    profile = tmp_path / "profiles" / "094dc6d5"
+    profile.mkdir(parents=True)
     monkeypatch.setenv("HERMES_HOME", str(profile))
     assert phoenix._agent_title() == "094dc6d5"
     (profile / "profile.yaml").write_text("display_name: Trợ lý bán hàng\n", encoding="utf-8")
     assert phoenix._agent_title() == "Trợ lý bán hàng"
+
+
+def test_the_root_home_is_the_default_profile(monkeypatch, tmp_path):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "data"))
+    assert phoenix._profile_name() == "default"
+
+
+def test_the_web_chat_profile_override_wins_over_the_env(monkeypatch, tmp_path):
+    # The TUI gateway serves every profile in one process: HERMES_HOME stays the root home
+    # and each turn is bound to its agent's profile through the context-local override.
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+    agent = tmp_path / "profiles" / "slug-1"
+    agent.mkdir(parents=True)
+    (agent / "profile.yaml").write_text("display_name: Trợ lý giám đốc\n", encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    token = set_hermes_home_override(str(agent))
+    try:
+        assert phoenix._agent_title() == "Trợ lý giám đốc"
+        assert phoenix._profile_name() == "slug-1"
+    finally:
+        reset_hermes_home_override(token)
+    assert phoenix._profile_name() == "default"
 
 
 # --- full input mode: every step shows the whole request ------------------------------------
