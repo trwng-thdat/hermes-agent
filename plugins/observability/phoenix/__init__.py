@@ -11,7 +11,10 @@ The three product flows are routed to three separate Phoenix **projects** (the
 
     platform == "cron"        -> project "cron"        (cron-scheduled turns)
     platform == "api_server"  -> project "wiki"        (agentic-ingest /v1/runs)
-    everything else           -> project "agent-chat"  (interactive chat)
+    everything else           -> project "agent-chat"  (interactive chat), titled with the
+                                 agent's display name (profile.yaml), the question as input
+
+A delegated child turn stays in the trace (and project) of the turn that spawned it.
 
 One TracerProvider is held per project so their spans land in distinct Phoenix
 projects within a single process.
@@ -25,6 +28,8 @@ or ``HERMES_PHOENIX_ENDPOINT`` is unset. Env:
                               (Phoenix Cloud: "api_key=...")
     HERMES_PHOENIX_PROJECT_CHAT / _WIKI / _CRON   project-name overrides; "off" stops
                               tracing that flow (e.g. trace chat only)
+    HERMES_PHOENIX_CHAT_PLATFORMS  optional comma-separated platforms traced as chat
+                              (e.g. "cli" = web chat only); empty = every chat platform
     HERMES_PHOENIX_SERVICE_NAME   service.name resource attr (default hermes-agent)
     HERMES_PHOENIX_CAPTURE    metadata | sanitized (default) | full
     HERMES_PHOENIX_MAX_CHARS  max chars per captured field (default 12000)
@@ -48,6 +53,7 @@ import re
 import threading
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Dict, Optional
 
 logger = logging.getLogger(__name__)
@@ -265,14 +271,31 @@ _ATEXIT_REGISTERED = False
 _PROJECT_OFF = frozenset({"off", "none", "false", "0"})
 
 
+def _chat_project() -> str:
+    return _env("HERMES_PHOENIX_PROJECT_CHAT") or "agent-chat"
+
+
+def _chat_platforms() -> frozenset:
+    """HERMES_PHOENIX_CHAT_PLATFORMS: the platforms whose turns are traced as chat
+    (e.g. "cli" = an app's web chat only); empty traces every chat platform."""
+    return frozenset(p.strip().lower() for p in _env("HERMES_PHOENIX_CHAT_PLATFORMS").split(",") if p.strip())
+
+
 def _project_for(platform: str, session_id: str) -> str:
     """Map a turn's origin to one of the three Phoenix projects (env-overridable)."""
+    # A delegated child stays inside the trace of the turn that spawned it, whatever it runs as.
+    parent = _SUBAGENT_PARENTS.get(session_id) if session_id else None
+    if parent is not None:
+        return parent[0]
     p = (platform or "").strip().lower()
     if p == "cron" or (session_id or "").startswith("cron_"):
         return _env("HERMES_PHOENIX_PROJECT_CRON") or "cron"
     if p == "api_server":
         return _env("HERMES_PHOENIX_PROJECT_WIKI") or "wiki"
-    return _env("HERMES_PHOENIX_PROJECT_CHAT") or "agent-chat"
+    allowed = _chat_platforms()
+    if allowed and p not in allowed:
+        return "off"
+    return _chat_project()
 
 
 def _tracer_for_project(project: str) -> Optional[Any]:
@@ -456,7 +479,10 @@ def _start_root(task_key: str, *, project: str, tracer: Any, task_id: str, sessi
     parent = _SUBAGENT_PARENTS.get(session_id) if session_id else None
     if parent is not None and _TRACERS.get(parent[0]) is not None:
         project, tracer = parent[0], _TRACERS[parent[0]]
-    span = tracer.start_span(_turn_name(user_text), context=parent[1] if parent is not None else None)
+    # A chat turn is titled with the agent it talks to (the question stays in input.value);
+    # cron, wiki and delegated children keep the task text as their title.
+    title = _agent_title() if parent is None and project == _chat_project() else _turn_name(user_text)
+    span = tracer.start_span(title, context=parent[1] if parent is not None else None)
     _set_attr(span, _OI_SPAN_KIND, _KIND_CHAIN)
     if session_id:
         _set_attr(span, _OI_SESSION_ID, session_id)
@@ -692,6 +718,20 @@ def _turn_name(user_text: str) -> str:
 def _profile_name() -> str:
     home = _env("HERMES_HOME")
     return os.path.basename(home.rstrip("/\\")) if home else ""
+
+
+def _agent_title() -> str:
+    """The agent's display name (``profile.yaml`` ``display_name``), else the profile name."""
+    home = _env("HERMES_HOME")
+    if home:
+        try:
+            from hermes_cli.profiles import read_profile_meta
+            name = read_profile_meta(Path(home)).get("display_name") or ""
+            if name:
+                return _one_line(name, 70)
+        except Exception as exc:  # noqa: BLE001 - a title must never break tracing
+            _debug(f"reading the profile display name failed: {exc}")
+    return _profile_name() or "agent turn"
 
 
 def _short_tool(name: str) -> str:

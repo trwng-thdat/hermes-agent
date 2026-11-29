@@ -52,9 +52,16 @@ def test_input_digest_shows_new_messages_only():
 
 # --- span tree (needs the OTel SDK; the Hermes image ships it) --------------------------------
 
+AGENT_NAME = "Trợ lý giám đốc"
+
+
 @pytest.fixture
-def spans(monkeypatch):
+def spans(monkeypatch, tmp_path):
     pytest.importorskip("opentelemetry.sdk")
+    profile = tmp_path / "agent-1"
+    profile.mkdir()
+    (profile / "profile.yaml").write_text(f"display_name: {AGENT_NAME}\n", encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(profile))
     from opentelemetry.sdk.trace import TracerProvider
     from opentelemetry.sdk.trace.export import SimpleSpanProcessor
     from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
@@ -92,7 +99,8 @@ def test_turn_tree(spans):
     phoenix.on_post_llm_call(assistant_response="Chưa tra được.", **{k: ids[k] for k in ("task_id", "session_id", "turn_id")})
 
     by_name = {s.name: s for s in spans.get_finished_spans()}
-    root = by_name["Có bao nhiêu kênh Zalo?"]
+    root = by_name[AGENT_NAME]  # a chat turn is titled with its agent; the question is its input
+    assert root.attributes["input.value"] == "Có bao nhiêu kênh Zalo?"
     step1, tool, step2 = by_name["1. → helpdesk.get_x"], by_name["helpdesk.get_x"], by_name["2. Trả lời"]
     gate = by_name["Claim gate: OK"]
 
@@ -133,13 +141,47 @@ def test_subagent_turn_nests_inside_the_parent_trace(spans):
     phoenix.on_post_llm_call(assistant_response="Xong.", **turn)
 
     by_name = {s.name: s for s in spans.get_finished_spans()}
-    root, delegate = by_name["Lấy khách theo tag"], by_name["delegate_task"]
+    root, delegate = by_name[AGENT_NAME], by_name["delegate_task"]
     agent, child_root = by_name["Subagent: Tra khách cho tag VIP"], by_name["Tra khách cho tag VIP"]
     assert agent.parent.span_id == delegate.context.span_id  # subagents nest under the delegate call
     assert child_root.parent.span_id == agent.context.span_id  # the child's turn nests under its subagent
     assert child_root.context.trace_id == root.context.trace_id  # one trace, not five separate ones
     assert by_name["1. Trả lời"].parent.span_id == child_root.context.span_id
     assert not phoenix._SUBAGENT_PARENTS
+
+
+# --- which turns are traced as chat, and their title ------------------------------------------
+
+def test_chat_platforms_keep_only_the_listed_platforms(monkeypatch):
+    monkeypatch.setenv("HERMES_PHOENIX_CHAT_PLATFORMS", "cli")
+    monkeypatch.delenv("HERMES_PHOENIX_PROJECT_CHAT", raising=False)
+    monkeypatch.delenv("HERMES_PHOENIX_PROJECT_CRON", raising=False)
+    phoenix._SUBAGENT_PARENTS.clear()
+    assert phoenix._project_for("cli", "20261129_021057_931250") == "agent-chat"
+    assert phoenix._project_for("tool", "20261129_011103_f34b81") == "off"
+    assert phoenix._project_for("subagent", "child") == "off"
+    assert phoenix._project_for("cron", "cron_abc_20261129_000000") == "cron"  # other flows keep their own switch
+
+
+def test_a_delegated_child_stays_in_its_parent_project(monkeypatch):
+    monkeypatch.setenv("HERMES_PHOENIX_CHAT_PLATFORMS", "cli")
+    monkeypatch.setitem(phoenix._SUBAGENT_PARENTS, "child", ("agent-chat", None))
+    assert phoenix._project_for("subagent", "child") == "agent-chat"
+
+
+def test_every_chat_platform_is_traced_when_none_is_listed(monkeypatch):
+    monkeypatch.delenv("HERMES_PHOENIX_CHAT_PLATFORMS", raising=False)
+    monkeypatch.delenv("HERMES_PHOENIX_PROJECT_CHAT", raising=False)
+    assert phoenix._project_for("tool", "s") == "agent-chat"
+
+
+def test_agent_title_falls_back_to_the_profile_name(monkeypatch, tmp_path):
+    profile = tmp_path / "094dc6d5"
+    profile.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(profile))
+    assert phoenix._agent_title() == "094dc6d5"
+    (profile / "profile.yaml").write_text("display_name: Trợ lý bán hàng\n", encoding="utf-8")
+    assert phoenix._agent_title() == "Trợ lý bán hàng"
 
 
 # --- full input mode: every step shows the whole request ------------------------------------
