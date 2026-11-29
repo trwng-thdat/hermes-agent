@@ -29,7 +29,7 @@ or ``HERMES_PHOENIX_ENDPOINT`` is unset. Env:
     HERMES_PHOENIX_PROJECT_CHAT / _WIKI / _CRON   project-name overrides; "off" stops
                               tracing that flow (e.g. trace chat only)
     HERMES_PHOENIX_CHAT_PLATFORMS  optional comma-separated platforms traced as chat
-                              (e.g. "cli" = web chat only); empty = every chat platform
+                              (e.g. "tool" = an embedding app's web chat only); empty = every chat platform
     HERMES_PHOENIX_SERVICE_NAME   service.name resource attr (default hermes-agent)
     HERMES_PHOENIX_CAPTURE    metadata | sanitized (default) | full
     HERMES_PHOENIX_MAX_CHARS  max chars per captured field (default 12000)
@@ -277,7 +277,7 @@ def _chat_project() -> str:
 
 def _chat_platforms() -> frozenset:
     """HERMES_PHOENIX_CHAT_PLATFORMS: the platforms whose turns are traced as chat
-    (e.g. "cli" = an app's web chat only); empty traces every chat platform."""
+    (e.g. "tool" = an embedding app's web chat, which opens TUI sessions with source "tool"); empty traces every chat platform."""
     return frozenset(p.strip().lower() for p in _env("HERMES_PHOENIX_CHAT_PLATFORMS").split(",") if p.strip())
 
 

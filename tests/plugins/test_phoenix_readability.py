@@ -153,18 +153,19 @@ def test_subagent_turn_nests_inside_the_parent_trace(spans):
 # --- which turns are traced as chat, and their title ------------------------------------------
 
 def test_chat_platforms_keep_only_the_listed_platforms(monkeypatch):
-    monkeypatch.setenv("HERMES_PHOENIX_CHAT_PLATFORMS", "cli")
+    # An embedding app's web chat opens TUI sessions with source "tool"; the CLI runs as "cli".
+    monkeypatch.setenv("HERMES_PHOENIX_CHAT_PLATFORMS", "tool")
     monkeypatch.delenv("HERMES_PHOENIX_PROJECT_CHAT", raising=False)
     monkeypatch.delenv("HERMES_PHOENIX_PROJECT_CRON", raising=False)
     phoenix._SUBAGENT_PARENTS.clear()
-    assert phoenix._project_for("cli", "20261129_021057_931250") == "agent-chat"
-    assert phoenix._project_for("tool", "20261129_011103_f34b81") == "off"
+    assert phoenix._project_for("tool", "20261129_011103_f34b81") == "agent-chat"
+    assert phoenix._project_for("cli", "20261129_021057_931250") == "off"
     assert phoenix._project_for("subagent", "child") == "off"
     assert phoenix._project_for("cron", "cron_abc_20261129_000000") == "cron"  # other flows keep their own switch
 
 
 def test_a_delegated_child_stays_in_its_parent_project(monkeypatch):
-    monkeypatch.setenv("HERMES_PHOENIX_CHAT_PLATFORMS", "cli")
+    monkeypatch.setenv("HERMES_PHOENIX_CHAT_PLATFORMS", "tool")
     monkeypatch.setitem(phoenix._SUBAGENT_PARENTS, "child", ("agent-chat", None))
     assert phoenix._project_for("subagent", "child") == "agent-chat"
 
