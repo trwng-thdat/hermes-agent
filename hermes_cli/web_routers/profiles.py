@@ -43,8 +43,8 @@ from hermes_state_health import STORAGE_CORRUPT, note_storage_error, storage_sta
 from starlette.concurrency import run_in_threadpool
 from hermes_cli.web_models import (
     ProfileCreate, ProfileActiveUpdate, ProfileExport, ProfileImport, ProfileRename,
-    ProfileSoulUpdate, ProfileDescriptionUpdate, ProfileModelUpdate, ProfileDescribeAuto,
-    SessionPrScanBody)
+    ProfileSoulUpdate, ProfileDescriptionUpdate, ProfileDisplayNameUpdate, ProfileModelUpdate,
+    ProfileDescribeAuto, SessionPrScanBody)
 from hermes_cli.web_server_profiles import _config_profile_scope, _hermes_home_scope
 
 # Same logger the handlers used before extraction (identical logger object).
@@ -937,6 +937,20 @@ async def update_profile_description_endpoint(name: str, body: ProfileDescriptio
         await run_in_threadpool(
             profiles_mod.write_profile_meta, profile_dir, description=text, description_auto=False)
     return {"ok": True, "description": text, "description_auto": False}
+
+
+@router.put("/api/profiles/{name}/display-name")
+async def update_profile_display_name_endpoint(name: str, body: ProfileDisplayNameUpdate):
+    """Set or clear a profile's presentation-only display name (``profile.yaml``
+    ``display_name``) without renaming its directory: an embedding app keys profiles by an
+    opaque id and keeps the human name here (the Phoenix plugin titles chat traces with it)."""
+    from hermes_cli import profiles as profiles_mod
+    profile_dir = _resolve_profile_dir(name)
+    text = (body.display_name or "").strip()
+    with _profile_errors("PUT /api/profiles/%s/display-name failed", name,
+                         not_found=(), bad_request=()):
+        await run_in_threadpool(profiles_mod.write_profile_meta, profile_dir, display_name=text)
+    return {"ok": True, "display_name": text}
 
 
 @router.put("/api/profiles/{name}/model")

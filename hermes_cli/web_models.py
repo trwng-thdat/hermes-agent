@@ -461,6 +461,9 @@ class ProfileActiveUpdate(BaseModel):
 class ProfileDescriptionUpdate(BaseModel):
     description: str = ""
 
+class ProfileDisplayNameUpdate(BaseModel):
+    display_name: str = ""
+
 class ProfileModelUpdate(BaseModel):
     provider: str
     model: str
