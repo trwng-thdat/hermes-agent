@@ -1282,7 +1282,22 @@ class AIAgent(
 
     def _append_guardrail_observation(self, tool_name: str, function_args: dict, function_result: str, *,
                                       failed: bool, tool_call_id: str = "") -> str:
+        """`_guardrail_observation` with its notice appended to the result (the pre-split shape)."""
+        function_result, notice = self._guardrail_observation(
+            tool_name, function_args, function_result, failed=failed, tool_call_id=tool_call_id,
+        )
+        return (function_result or "") + "\n\n" + notice if notice else function_result
+
+    def _guardrail_observation(self, tool_name: str, function_args: dict, function_result: Any, *,
+                               failed: bool, tool_call_id: str = "") -> tuple[Any, str]:
+        """Observe one finished call; return ``(result, notice)``.
+
+        ``notice`` is Hermes's own guidance (loop warning/halt, identical-call notice), kept apart
+        from the tool's output so the caller can place it outside the untrusted-data wrapper an
+        ``mcp_``/``browser_``/web result gets, and after any spill-to-file preview. Inside that
+        wrapper the model is told not to follow directives, so a warning there goes unheeded."""
         decision = self._tool_guardrails.after_call(tool_name, function_args, function_result, failed=failed)
+        notices: list[str] = []
         # Identical-call stall guards observe the RAW result (before the per-call loop suffix) and are applied
         # at result construction so tool results stay append-only / cache-safe.
         stall_notice = result_stub = None
@@ -1300,18 +1315,18 @@ class AIAgent(
         if result_stub and isinstance(function_result, str):
             function_result = result_stub
         if decision.action in {"warn", "halt"}:
-            function_result = append_toolguard_guidance(function_result, decision)
+            notices.append(append_toolguard_guidance("", decision).lstrip("\n"))
         if decision.should_halt:
             self._set_tool_guardrail_halt(decision)
         else:
             # observe_call may have raised the identical-call streak or batch-cycle halt (hard_stop_enabled, tool-agnostic).
             streak_halt = self._tool_guardrails.halt_decision
             if streak_halt is not None and streak_halt.code in ("identical_call_streak_halt", "identical_cycle_halt"):
-                function_result = append_toolguard_guidance(function_result, streak_halt)
+                notices.append(append_toolguard_guidance("", streak_halt).lstrip("\n"))
                 self._set_tool_guardrail_halt(streak_halt)
         if stall_notice:
-            function_result = (function_result or "") + "\n\n" + stall_notice
-        return function_result
+            notices.append(stall_notice)
+        return function_result, "\n\n".join(n for n in notices if n)
 
     def _stall_guards_enabled(self) -> bool:
         """Config gate for the runtime anti-stall guards (agent.stall_guards)."""

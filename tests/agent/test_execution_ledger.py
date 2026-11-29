@@ -90,7 +90,7 @@ def test_scenario2_receipt_is_merged_into_the_result_without_a_read_back():
     receipt = json.loads(result)[RECEIPT_KEY]
     assert receipt == {
         "operation_id": "call_1", "tool": TAG, "status": SUCCEEDED, "verified": True,
-        "evidence": "authoritative API response",
+        "evidence": "authoritative API response", "target": "customer_id=c_456 tagID=vip",
     }
     assert [r.status for r in agent._execution_ledger.receipts] == [SUCCEEDED]
 

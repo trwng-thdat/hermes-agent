@@ -23,7 +23,7 @@ def _agent_returning(monkeypatch, payload):
     agent._tool_guardrails = MagicMock()
     agent._tool_guardrails.before_call = lambda name, args: MagicMock(allows_execution=True)
     agent._invoke_tool = MagicMock(return_value=payload)
-    agent._append_guardrail_observation = lambda name, args, result, *a, **kw: result
+    agent._guardrail_observation = lambda name, args, result, *a, **kw: (result, "")
     return agent
 
 

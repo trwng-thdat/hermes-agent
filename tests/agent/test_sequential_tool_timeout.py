@@ -87,8 +87,8 @@ def _make_agent(tmp_path: Path) -> AIAgent:
             skip_memory=True,
         )
     agent._flush_messages_to_session_db = MagicMock(return_value=True)
-    agent._append_guardrail_observation = MagicMock(
-        side_effect=lambda _name, _args, result, **_kwargs: result
+    agent._guardrail_observation = MagicMock(
+        side_effect=lambda _name, _args, result, **_kwargs: (result, "")
     )
     agent._record_file_mutation_result = MagicMock()
     agent._subdirectory_hints.check_tool_call = MagicMock(return_value="")

@@ -737,6 +737,9 @@ def finalize_turn(
             turn_exit_reason=_turn_exit_reason,
             model=agent.model,
             platform=_platform,
+            # Which tool a tool-loop halt stopped and after how many calls ({code, tool_name, count,
+            # message}; no argument values), so a webhook consumer can say more than "guardrail_halt".
+            guardrail=result.get("guardrail"),
         )
 
     agent._turn_preflight_display_snapshot = None

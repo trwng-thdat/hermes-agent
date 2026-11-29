@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections import deque
 from dataclasses import asdict, dataclass, field, fields
 from typing import Any, Mapping
@@ -74,6 +75,8 @@ _THRESHOLD_SOURCES: dict[str, tuple[str, str]] = {
     "exact_failure_block_after": ("hard_stop_after", "exact_failure"),
     "same_tool_failure_halt_after": ("hard_stop_after", "same_tool_failure"),
     "no_progress_block_after": ("hard_stop_after", "idempotent_no_progress"),
+    "same_error_warn_after": ("warn_after", "same_error"),
+    "same_error_halt_after": ("hard_stop_after", "same_error"),
 }
 
 # Per-turn caps on runaway-prone tools (counters reset in reset_for_turn).
@@ -134,6 +137,9 @@ class ToolCallGuardrailConfig:
     same_tool_failure_halt_after: int = 8
     no_progress_warn_after: int = 2
     no_progress_block_after: int = 5
+    # The same error (normalized, see failure_signature) from any tool, with any arguments.
+    same_error_warn_after: int = 3
+    same_error_halt_after: int = 6
     idempotent_tools: frozenset[str] = field(default_factory=lambda: IDEMPOTENT_TOOL_NAMES)
     mutating_tools: frozenset[str] = field(default_factory=lambda: MUTATING_TOOL_NAMES)
     loop_caps: LoopCapConfig = field(default_factory=LoopCapConfig)
@@ -220,6 +226,45 @@ def canonical_tool_args(args: Mapping[str, Any]) -> str:
     return _canonical_json(args)
 
 
+_SIG_QUOTED_RE = re.compile(r"'[^'\n]{0,200}'|\"[^\"\n]{0,200}\"|`[^`\n]{0,200}`")
+_SIG_ID_RE = re.compile(
+    r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b"   # uuid
+    r"|\b\S+@\S+\.\w+\b"                                                  # email
+    r"|https?://\S+"                                                      # url
+    r"|0x[0-9a-f]+|\b[0-9a-f]{12,}\b|\d+",                                # hex ids, numbers
+    re.IGNORECASE,
+)
+_SIG_MIN_LETTERS = 6
+
+
+def _error_text(result: str) -> str:
+    """The error a failed result carries: a JSON ``error`` (or its ``message``/``code``), else the
+    result's first non-empty line."""
+    data = safe_json_loads(result)
+    if isinstance(data, dict):
+        err = data.get("error") if data.get("error") not in (None, "", False) else data.get("message")
+        if isinstance(err, dict):
+            err = err.get("message") or err.get("code") or json.dumps(err, sort_keys=True)
+        if isinstance(err, (str, int, float)) and str(err).strip():
+            return str(err)
+    head = result[:500]
+    return next((line for line in head.splitlines() if line.strip()), head)
+
+
+def failure_signature(result: str | None) -> str | None:
+    """A short hash of a failed result's error with its variable parts (ids, numbers, emails, urls,
+    quoted values) blanked, so the same error on a different record or argument hashes the same:
+    ``deal 123 not found`` and ``deal 456 not found`` match, ``permission denied`` and ``field
+    'stage' is required`` do not. None when too little text is left to tell errors apart."""
+    if not isinstance(result, str) or not result.strip():
+        return None
+    text = _SIG_ID_RE.sub("#", _SIG_QUOTED_RE.sub("'_'", _error_text(result)))
+    text = " ".join(text.lower().split())[:160]
+    if sum(ch.isalpha() for ch in text) < _SIG_MIN_LETTERS:
+        return None
+    return _sha256(text)[:16]
+
+
 def classify_tool_failure(tool_name: str, result: str | None) -> tuple[bool, str]:
     """Fallback classifier used only when callers don't pass ``failed``; mirrors
     ``agent.display._detect_tool_failure`` so the guardrail never disagrees with the CLI's ``[error]`` tag."""
@@ -261,9 +306,22 @@ _DECISION_MESSAGES: dict[str, str] = {
         "Stopped {tool_name}: it failed {count} times this turn. "
         "Stop retrying the same failing tool path and choose a different approach."
     ),
+    # The same-error messages name tools and counts only, never the error text: the notice sits
+    # outside the untrusted-data wrapper, and the error came from the tool (attacker-controllable).
+    "repeated_error_halt": (
+        "Stopped {tool_name}: the same error has come back {count} times this turn, from {tools} "
+        "tool(s) and with different arguments. Retrying will not get past it; explain the blocker "
+        "(a missing permission, an expired login, a required field) instead."
+    ),
+    "repeated_error_warning": (
+        "{tool_name} returned the same error as earlier failed calls this turn ({count} times, from "
+        "{tools} tool(s)). Changing the arguments or the tool has not helped: read the error and fix "
+        "its cause (a missing permission, an expired login, a required field), or tell the user what "
+        "is blocking."
+    ),
     "repeated_exact_failure_warning": (
-        "{tool_name} has failed {count} times with identical arguments. This looks like a loop; "
-        "inspect the error and change strategy instead of retrying it unchanged."
+        "{tool_name} has failed {count} times with identical arguments. Calling it again unchanged "
+        "will fail the same way: address the cause of the error, or tell the user what is blocking."
     ),
     "idempotent_no_progress_warning": (
         "{tool_name} returned the same result {count} times. Use the result already provided "
@@ -326,6 +384,11 @@ class ToolCallGuardrailController:
     def reset_for_turn(self) -> None:
         self._exact_failure_counts: dict[ToolCallSignature, int] = {}
         self._same_tool_failure_counts: dict[str, int] = {}
+        # failure_signature -> (failed calls, tools that returned it). Catches the loop the per-tool
+        # counters miss: one blocker (an expired login, a missing permission) answered by trying
+        # other arguments AND other tools.
+        self._error_sig_counts: dict[str, int] = {}
+        self._error_sig_tools: dict[str, set[str]] = {}
         # signature -> a mutating call succeeded since its last failure
         self._progress_since_failure: dict[ToolCallSignature, bool] = {}
         self._no_progress: dict[ToolCallSignature, tuple[str, int]] = {}
@@ -417,6 +480,14 @@ class ToolCallGuardrailController:
                 and same_count >= self.config.same_tool_failure_halt_after
             ):
                 return self._decide("halt", "same_tool_failure_halt", tool_name, same_count, signature)
+            error_count, error_tools = self._count_error_signature(tool_name, result)
+            if (
+                self.config.hard_stop_enabled
+                and error_count >= self.config.same_error_halt_after
+            ):
+                return self._decide(
+                    "halt", "repeated_error_halt", tool_name, error_count, signature, tools=error_tools,
+                )
             if warnings and exact_count >= self.config.exact_failure_warn_after:
                 return self._decide("warn", "repeated_exact_failure_warning", tool_name, exact_count, signature)
             if warnings and same_count >= self.config.same_tool_failure_warn_after:
@@ -424,15 +495,26 @@ class ToolCallGuardrailController:
                     "warn", "same_tool_failure_warning", tool_name, same_count, signature,
                     message=_tool_failure_recovery_hint(tool_name, same_count),
                 )
+            if warnings and error_count >= self.config.same_error_warn_after:
+                return self._decide(
+                    "warn", "repeated_error_warning", tool_name, error_count, signature, tools=error_tools,
+                )
             return ToolGuardrailDecision(tool_name=tool_name, count=exact_count, signature=signature)
 
         self._exact_failure_counts.pop(signature, None)
         self._same_tool_failure_counts.pop(tool_name, None)
+        # The tool got through: an error it returned before was about those arguments, not a
+        # blocker for the whole turn.
+        for sig in [s for s, tools in self._error_sig_tools.items() if tool_name in tools]:
+            self._error_sig_counts.pop(sig, None)
+            self._error_sig_tools.pop(sig, None)
         # A successful mutation is progress for every failing signature still counted
         # this turn. Pure loops never mutate between attempts, so the replay detector keeps its teeth.
         if tool_name in PROGRESS_RESET_TOOL_NAMES or file_mutation_result_landed(tool_name, result):
             self._progress_since_failure.update(dict.fromkeys(self._exact_failure_counts, True))
             self._same_tool_failure_counts.clear()
+            self._error_sig_counts.clear()
+            self._error_sig_tools.clear()
         if not self._is_idempotent(tool_name):
             self._no_progress.pop(signature, None)
             return ToolGuardrailDecision(tool_name=tool_name, signature=signature)
@@ -444,6 +526,20 @@ class ToolCallGuardrailController:
         if warnings and repeat_count >= self.config.no_progress_warn_after:
             return self._decide("warn", "idempotent_no_progress_warning", tool_name, repeat_count, signature)
         return ToolGuardrailDecision(tool_name=tool_name, count=repeat_count, signature=signature)
+
+    def _count_error_signature(self, tool_name: str, result: str | None) -> tuple[int, int]:
+        """Count this failure under its error signature; return ``(calls, distinct tools)`` for it.
+        Failure-tolerant tools (a shell, a code runner) are left out: a run of red commands there
+        is diagnosis, and their first error line is too varied to sign."""
+        if tool_name in FAILURE_TOLERANT_TOOL_NAMES:
+            return 0, 0
+        sig = failure_signature(result)
+        if sig is None:
+            return 0, 0
+        count = self._error_sig_counts[sig] = self._error_sig_counts.get(sig, 0) + 1
+        tools = self._error_sig_tools.setdefault(sig, set())
+        tools.add(tool_name)
+        return count, len(tools)
 
     def _is_idempotent(self, tool_name: str) -> bool:
         return tool_name not in self.config.mutating_tools and tool_name in self.config.idempotent_tools
@@ -587,8 +683,21 @@ def append_toolguard_guidance(result: str, decision: ToolGuardrailDecision) -> s
     return (result or "") + f"\n\n[{label}: {decision.code}; count={decision.count}; {decision.message}]"
 
 
+# An MCP tool acts on someone else's system (a CRM, a mailbox): when it keeps failing the cause is
+# usually there -- a permission, a login, a missing record -- and more calls, or other tools, do not
+# fix it. The coding hint below ("keep using tools, try a different tool") made agents probe every
+# other tool of the server when it was placed where they act on it (A/B, 2026-11-28).
+_MCP_FAILURE_HINT = (
+    "{tool_name} has failed {count} times this turn. Read the latest error. If its cause is outside "
+    "your control (a permission, an expired login, a missing record, a service outage), more calls "
+    "will not fix it: tell the user what is blocking. Retry only with a change that addresses that error."
+)
+
+
 def _tool_failure_recovery_hint(tool_name: str, count: int) -> str:
     """Action-oriented guidance for recovering from repeated tool failures."""
+    if tool_name.startswith("mcp_"):
+        return _MCP_FAILURE_HINT.format(tool_name=tool_name, count=count)
     common = (
         f"{tool_name} has failed {count} times this turn. This looks like a loop. "
         "Do not switch to text-only replies; keep using tools, but diagnose before retrying. "

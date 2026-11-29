@@ -479,16 +479,24 @@ def make_tool_result_message(
     tool_call_id: str,
     *,
     effect_disposition: str | None = None,
+    runtime_notice: str = "",
+    hermes_authored: bool = False,
 ) -> dict:
     """Build a tool-result message: OpenAI ``name`` (wire format) plus internal ``tool_name``
     (session DB). High-risk tool content (web_extract, web_search, browser_*, mcp_*) is
     wrapped in untrusted-data delimiters — the defense against indirect prompt injection.
+
+    ``runtime_notice`` is Hermes's own guidance on this call (a tool-loop warning or halt): it
+    goes AFTER the wrapper, where the model may act on it. ``hermes_authored`` marks content the
+    tool never produced (a call blocked before it ran), which is not wrapped at all.
     """
     # Replay-recovery callers bypass the executor's canonical-id helper, so normalize here too.
     tool_call_id = _normalize_tool_call_id(tool_call_id)
     # Elision notice is appended to the RAW content first, THEN wrapped, so it sits inside
     # the untrusted block next to the data it describes — once, at construction (cache-safe).
-    wrapped = _maybe_wrap_untrusted(name, _maybe_append_elision_notice(name, content))
+    wrapped = content if hermes_authored else _maybe_wrap_untrusted(name, _maybe_append_elision_notice(name, content))
+    if runtime_notice:
+        wrapped = _with_runtime_notice(wrapped, runtime_notice)
     message = stamp_message_timestamp({
         "role": "tool",
         "name": name,
@@ -519,6 +527,16 @@ _DELIMITER_TOKEN_RE = re.compile(r"untrusted_tool_result", re.IGNORECASE)
 
 def _is_untrusted_tool(name: Optional[str]) -> bool:
     return bool(name) and (name in _UNTRUSTED_TOOL_NAMES or name.startswith(_UNTRUSTED_TOOL_PREFIXES))
+
+
+def _with_runtime_notice(content: Any, notice: str) -> Any:
+    """``content`` with ``notice`` after it: a trailing paragraph on a string, a trailing text part
+    on a multimodal list. Other shapes are stringified, as the wire format would."""
+    if isinstance(content, list):
+        return [*content, {"type": "text", "text": notice}]
+    if content is None:
+        return notice
+    return f"{content if isinstance(content, str) else str(content)}\n\n{notice}"
 
 
 def _is_text_item(item: Any) -> bool:

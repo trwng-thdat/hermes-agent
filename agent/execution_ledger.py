@@ -203,11 +203,47 @@ class Receipt:
     evidence: str = ""
     error: str = ""
     dedup_of: str = ""
+    # The record the call acted on, from its id-like arguments ("dealId=105"); "" when it names none.
+    target: str = ""
+    # The other argument names, sorted and comma-joined: which fields the call set. Internal only.
+    fields: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         out = {k: v for k, v in asdict(self).items() if v not in ("", None)}
         out.pop("args_digest", None)
+        out.pop("fields", None)
         return out
+
+
+# Argument names that pick the record a write acts on: ``id``/``dealId``/``deal_id``, a recipient.
+_TARGET_KEY = re.compile(r"(?:^|_)(?:id|ids|uuid|email|emails|to|recipient|recipients|phone|slug)$|[a-z](?:Id|Ids|ID|IDs)$")
+_TARGET_VALUE_MAX = 60
+
+
+def args_target(args: Any) -> str:
+    """``key=value`` of a call's id-like arguments, sorted (``"dealId=105"``); "" when there are none.
+    Two calls with the same tool and target act on the same record whatever else differs."""
+    if not isinstance(args, dict):
+        return ""
+    parts = []
+    for key in sorted(args):
+        value = args[key]
+        if not isinstance(key, str) or not _TARGET_KEY.search(key) or value in (None, "", [], {}):
+            continue
+        text = ",".join(map(str, value)) if isinstance(value, (list, tuple)) else str(value)
+        parts.append(f"{key}={text[:_TARGET_VALUE_MAX]}")
+    return " ".join(parts)
+
+
+def args_fields(args: Any) -> str:
+    """The non-target argument names of a call, sorted and comma-joined."""
+    if not isinstance(args, dict):
+        return ""
+    return ",".join(sorted(k for k in args if isinstance(k, str) and not _TARGET_KEY.search(k)))
+
+
+def _target_kwargs(args: Any) -> Dict[str, str]:
+    return {"target": args_target(args), "fields": args_fields(args)}
 
 
 def args_digest(name: str, args: Any) -> str:
@@ -216,6 +252,28 @@ def args_digest(name: str, args: Any) -> str:
     except (TypeError, ValueError):
         canonical = repr(args)
     return hashlib.sha256(f"{normalize_tool_name(name)}\n{canonical}".encode("utf-8")).hexdigest()[:16]
+
+
+# An error written as the text of a normal MCP result (the server never set ``isError``): a status
+# line ("403: Forbidden", "500 Internal Server Error") or an "Error..." line at its very start.
+_TEXT_STATUS = re.compile(r"^\s*(?P<code>[45]\d\d)\b\s*(?::|-|\s[A-Z])")
+_TEXT_ERROR = re.compile(r"^\s*(?:error|exception|traceback)\b", re.I)
+
+
+def _text_result_failure(data: dict) -> Optional[tuple]:
+    """``(status, verified, evidence, error)`` when the envelope's text result is an error message,
+    else None. Never verified: it is read off prose, not an authoritative body."""
+    text = data.get("result")
+    if not isinstance(text, str) or _loads(text) is not None:
+        return None
+    status = _TEXT_STATUS.match(text)
+    if status:
+        uncertain = status.group("code").startswith("5")
+        return (UNKNOWN if uncertain else FAILED), False, "the tool's text reports an error", text[:300]
+    if _TEXT_ERROR.match(text):
+        uncertain = bool(_UNCERTAIN_ERROR.search(text))
+        return (UNKNOWN if uncertain else FAILED), False, "the tool's text reports an error", text[:300]
+    return None
 
 
 def classify(name: str, result: Any, args: Optional[dict] = None) -> tuple:
@@ -238,6 +296,9 @@ def classify(name: str, result: Any, args: Optional[dict] = None) -> tuple:
         if _UNCERTAIN_ERROR.search(text):
             return UNKNOWN, False, "no final response from the API", text[:300]
         return FAILED, False, "the tool returned an error", text[:300]
+    text_failure = _text_result_failure(data)
+    if text_failure is not None:
+        return text_failure
     body = response_body(data)
     reason = body_failure(body)
     if reason:
@@ -259,6 +320,8 @@ class ExecutionLedger:
     # Call order of reads after an UNKNOWN, so a retry is allowed only once state was checked.
     _reads_since: Dict[str, int] = field(default_factory=dict)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+    # Receipts already covered by an outcome table the model was shown (outcome_notice).
+    noticed: int = 0
 
     def record(self, receipt: Receipt) -> None:
         with self._lock:
@@ -330,7 +393,7 @@ def before_execute(agent: Any, name: str, args: Any, call_id: str) -> Optional[s
             receipt = Receipt(
                 operation_id=call_id or f"op_{digest}", tool=name, status=SUCCEEDED, verified=prior.verified,
                 args_digest=digest, evidence="already done earlier this turn; not executed again",
-                dedup_of=prior.operation_id,
+                dedup_of=prior.operation_id, **_target_kwargs(args),
             )
             ledger.record(receipt)
             return json.dumps({
@@ -341,7 +404,7 @@ def before_execute(agent: Any, name: str, args: Any, call_id: str) -> Optional[s
             receipt = Receipt(
                 operation_id=call_id or f"op_{digest}", tool=name, status=UNKNOWN, verified=False,
                 args_digest=digest, evidence="retry refused until the current state is checked",
-                dedup_of=prior.operation_id,
+                dedup_of=prior.operation_id, **_target_kwargs(args),
             )
             ledger.record(receipt)
             return json.dumps({
@@ -374,7 +437,7 @@ def after_execute(agent: Any, name: str, args: Any, call_id: str, result: Any) -
             status, verified, evidence, error = SUCCEEDED, True, f"already applied by {prior.operation_id}", ""
         receipt = Receipt(
             operation_id=call_id or f"op_{digest}", tool=name, status=status, verified=verified,
-            args_digest=digest, evidence=evidence, error=error,
+            args_digest=digest, evidence=evidence, error=error, **_target_kwargs(args),
         )
         ledger.record(receipt)
         if status == UNKNOWN:
@@ -400,21 +463,140 @@ def receipt_from_result(name: str, call_id: str, text: str, args: Optional[dict]
             operation_id=str(stamped.get("operation_id") or call_id), tool=name, status=stamped["status"],
             verified=bool(stamped.get("verified")), args_digest=args_digest(name, args),
             evidence=str(stamped.get("evidence") or ""), error=str(stamped.get("error") or ""),
-            dedup_of=str(stamped.get("dedup_of") or ""),
+            dedup_of=str(stamped.get("dedup_of") or ""), **_target_kwargs(args),
         )
     status, verified, evidence, error = classify(name, text, args)
     return Receipt(
         operation_id=call_id, tool=name, status=status, verified=verified,
-        args_digest=args_digest(name, args), evidence=evidence, error=error,
+        args_digest=args_digest(name, args), evidence=evidence, error=error, **_target_kwargs(args),
     )
 
 
 def summarize(receipts: Sequence[Receipt]) -> Dict[str, List[Receipt]]:
-    """Final state per operation (a later call of the same tool + arguments wins)."""
+    """Final state per operation (a later call of the same tool + arguments wins).
+
+    A FAILED or UNKNOWN call is resolved by a later SUCCEEDED call of the same tool on the same
+    record (``target``) that either set the same fields again, or followed a refusal of the call's
+    own arguments (400/422, an unknown or invalid field): a write retried with a corrected field is
+    done, not failed. A later success on other fields of that record does not resolve it, and calls
+    that name no record are never resolved this way."""
     final: Dict[str, Receipt] = {}
     for receipt in receipts:
         final[receipt.args_digest] = receipt
+    order = list(receipts)
     out: Dict[str, List[Receipt]] = {SUCCEEDED: [], FAILED: [], UNKNOWN: []}
     for receipt in final.values():
+        if receipt.status != SUCCEEDED and _resolved_later(receipt, order):
+            continue
         out[receipt.status].append(receipt)
     return out
+
+
+# A refusal of the request's own shape: the retry that fixes it is the same write, corrected.
+_BAD_ARGUMENTS = re.compile(
+    r"^\s*(?:400|422)\b|unknown (?:field|argument|parameter|property)|invalid (?:field|argument|parameter|value)|"
+    r"is required|required (?:field|property)|validation (?:error|failed)|unexpected (?:field|keyword|argument)",
+    re.I,
+)
+
+
+def _resolved_later(receipt: Receipt, order: Sequence[Receipt]) -> bool:
+    if not receipt.target:
+        return False
+    tool = normalize_tool_name(receipt.tool)
+    wanted = set(filter(None, receipt.fields.split(",")))
+    malformed = receipt.status == FAILED and bool(_BAD_ARGUMENTS.search(receipt.error or ""))
+    seen = False
+    for other in order:
+        if other is receipt:
+            seen = True
+            continue
+        if not seen or other.status != SUCCEEDED or other.target != receipt.target:
+            continue
+        if normalize_tool_name(other.tool) != tool:
+            continue
+        if malformed or wanted <= set(filter(None, other.fields.split(","))):
+            return True
+    return False
+
+
+# --- the turn's outcome table ----------------------------------------------------------------
+#
+# The model is told what its writes did before it writes its answer, in one place: the receipts
+# are otherwise a key at the end of each result (inside the untrusted-data wrapper for MCP tools),
+# and a batch of five writes leaves it to count five results. The table states facts only, never
+# advice: a directive placed outside the wrapper is followed to the letter. It never echoes a
+# tool's error text, which is attacker-controllable and would sit outside the wrapper: only an
+# HTTP status or the kind of failure.
+
+OUTCOME_HEADER = "[Outcome of this turn's write actions, recorded by the system from the tool results]"
+_OUTCOME_ROWS = (
+    (SUCCEEDED, "✓ succeeded"),
+    (FAILED, "✗ failed (did not happen)"),
+    (UNKNOWN, "? not confirmed (may or may not have happened)"),
+)
+_MAX_TARGETS_PER_ROW = 8
+_STATUS_CODE = re.compile(r"^\s*(?:HTTP\s*)?([1-5]\d\d)\b")
+_SAFE_TARGET = re.compile(r"[^\w@.,=:+\- ]")
+
+
+def _failure_kind(receipt: Receipt) -> str:
+    """A short, safe label for why a write failed: its HTTP status or the kind of failure."""
+    text = receipt.error or ""
+    code = _STATUS_CODE.match(text)
+    if code:
+        return code.group(1)
+    if _UNCERTAIN_ERROR.search(text):
+        return "no final response"
+    if receipt.evidence == "postcondition not met":
+        return "the saved value differs from the one sent"
+    return "error"
+
+
+def _row_label(receipt: Receipt) -> str:
+    tool = re.sub(r"^helpdesk_", "", normalize_tool_name(receipt.tool))
+    target = _SAFE_TARGET.sub("", receipt.target)[:80]
+    return f"{tool} {target}".strip()
+
+
+def outcome_table(receipts: Sequence[Receipt]) -> str:
+    """The final state of each write this turn, grouped as succeeded / failed / not confirmed."""
+    state = summarize(receipts)
+    lines = [OUTCOME_HEADER]
+    for status, label in _OUTCOME_ROWS:
+        items = []
+        for receipt in state[status]:
+            item = _row_label(receipt)
+            if status != SUCCEEDED:
+                item += f" ({_failure_kind(receipt)})"
+            items.append(item)
+        if not items:
+            continue
+        shown = items[:_MAX_TARGETS_PER_ROW]
+        more = f"; +{len(items) - len(shown)} more" if len(items) > len(shown) else ""
+        lines.append(f"{label}: " + "; ".join(shown) + more)
+    return "\n".join(lines) if len(lines) > 1 else ""
+
+
+def outcome_notice(agent: Any) -> str:
+    """The outcome table to show after a batch, or "" when it would add nothing: no write since the
+    last table, or a single write that succeeded (its result already says so)."""
+    try:
+        ledger = getattr(agent, "_execution_ledger", None)
+        if not isinstance(ledger, ExecutionLedger):
+            return ""
+        if ledger.turn_id != str(getattr(agent, "_current_turn_id", "") or ""):
+            return ""
+        with ledger._lock:
+            receipts = [r for r in ledger.receipts if not r.dedup_of]
+            fresh = len(ledger.receipts) > ledger.noticed
+            ledger.noticed = len(ledger.receipts)
+        if not fresh or not receipts:
+            return ""
+        state = summarize(receipts)
+        if len(receipts) == 1 and state[SUCCEEDED]:
+            return ""
+        return outcome_table(receipts)
+    except Exception:
+        logger.debug("outcome table failed", exc_info=True)
+        return ""

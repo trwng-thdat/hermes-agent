@@ -133,6 +133,9 @@ def _fake_agent(stall_guards=True):
     agent._set_tool_guardrail_halt = (
         lambda decision: AIAgent._set_tool_guardrail_halt(agent, decision)
     )
+    agent._guardrail_observation = (
+        lambda *a, **kw: AIAgent._guardrail_observation(agent, *a, **kw)
+    )
     agent._append = (
         lambda name, args, result, failed=False, tool_call_id="": (
             AIAgent._append_guardrail_observation(

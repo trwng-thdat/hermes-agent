@@ -1048,6 +1048,7 @@ def _commit_tool_result(
     error_preview: Callable[[Any], Any] = lambda result: result,
     success_log_chars: Optional[int] = None,
     verbose_text: Callable[[Any], Any] = lambda result: result,
+    batch_last: bool = False,
 ):
     """Observe (``observed`` results only) and log the outcome; mark the tool done; persist/
     spill, hint, wrap and append the result; flush the session DB; project ``tool.completed``.
@@ -1058,9 +1059,12 @@ def _commit_tool_result(
     pre-persist content for UI previews) or ``None`` when the flush failed (stop the batch).
     """
     function_name, function_args, tool_call_id, effective_task_id = ref.name, ref.args, ref.call_id, ref.task_id
+    # Hermes's own guidance on this call, kept out of the tool's output: it is placed after the
+    # untrusted-data wrapper and after any spill-to-file preview (make_tool_result_message).
+    guard_notice = ""
     if observed:
         if not blocked:
-            function_result = agent._append_guardrail_observation(
+            function_result, guard_notice = agent._guardrail_observation(
                 function_name, function_args, function_result, failed=is_error, tool_call_id=tool_call_id,
             )
         if is_error:
@@ -1109,7 +1113,15 @@ def _commit_tool_result(
     # Multimodal dicts become an OpenAI-style content list; text-only servers get a
     # string-safe fallback so a rejected image result never poisons history.
     _tool_content = agent._tool_result_content_for_active_model(function_name, persisted_result)
-    tool_message = make_tool_result_message(function_name, _tool_content, tool_call_id, effect_disposition=effect_disposition)
+    if batch_last:
+        # The last result of a batch carries the turn's outcome table (when a write landed since the
+        # last one): the model reads it right before it decides what to say.
+        from agent.execution_ledger import outcome_notice
+        guard_notice = "\n\n".join(n for n in (guard_notice, outcome_notice(agent)) if n)
+    tool_message = make_tool_result_message(
+        function_name, _tool_content, tool_call_id, effect_disposition=effect_disposition,
+        runtime_notice=guard_notice, hermes_authored=blocked,
+    )
     messages.append(tool_message)
     if not _flush_session_db_after_tool_progress(agent, messages, stage=f"tool result {function_name}"):
         return None
@@ -1498,6 +1510,7 @@ def _append_batch_results(agent, messages: list, effective_task_id: str, batch: 
             budget=budget, tool_duration=tool_duration, is_error=is_error, blocked=blocked,
             effect_disposition=effect_disposition, observed=r is not None,
             error_preview=lambda res: _multimodal_text_summary(res)[:200],
+            batch_last=i == len(batch.parsed_calls) - 1,
         )
         if committed is None:
             return False
@@ -1742,7 +1755,7 @@ def _run_sequential_call(
     return managed, tool_duration
 
 
-def _publish_sequential_result(agent, messages: list, ref: _ToolCallRef, managed: _ManagedToolResult, *, tool_duration: float, index: int, budget: BudgetConfig, transform_applied: bool) -> bool:
+def _publish_sequential_result(agent, messages: list, ref: _ToolCallRef, managed: _ManagedToolResult, *, tool_duration: float, index: int, budget: BudgetConfig, transform_applied: bool, batch_last: bool = False) -> bool:
     """Terminal hook → observe → commit → completion callbacks/print for one sequential
     result; False when the incremental flush failed (the caller must stop the batch)."""
     ref.args, ref.trace, function_result = managed.args, managed.middleware_trace, managed.result
@@ -1771,6 +1784,7 @@ def _publish_sequential_result(agent, messages: list, ref: _ToolCallRef, managed
         error_preview=lambda res: res[:200] if isinstance(res, str) and not agent.verbose_logging else res,
         success_log_chars=_result_len,
         verbose_text=_multimodal_text_summary,
+        batch_last=batch_last,
     )
     if committed is None:
         return False
@@ -1835,7 +1849,8 @@ def _execute_tool_calls_sequential(agent, assistant_message, messages: list, eff
             tool_start_time=tool_start_time,
         )
         if not _publish_sequential_result(agent, messages, ref, managed, tool_duration=tool_duration, index=i,
-                                          budget=_tool_budget, transform_applied=dispatch.transform_applied):
+                                          budget=_tool_budget, transform_applied=dispatch.transform_applied,
+                                          batch_last=i == len(tool_calls)):
             return
 
         if agent._interrupt_requested and i < len(tool_calls):

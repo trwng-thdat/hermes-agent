@@ -89,7 +89,7 @@ def _make_agent(monkeypatch):
     stub._subdirectory_hints = MagicMock()
     stub._subdirectory_hints.check_tool_call = lambda *a, **kw: None
     stub._flush_messages_to_session_db = lambda *a, **kw: None
-    stub._append_guardrail_observation = lambda name, result, *a, **kw: result
+    stub._guardrail_observation = lambda name, args, result, *a, **kw: (result, "")
     stub.interrupt = _ra.AIAgent.interrupt.__get__(stub)
     stub.clear_interrupt = _ra.AIAgent.clear_interrupt.__get__(stub)
     stub._guardrail_block_result = lambda d: json.dumps({"error": "blocked"})
