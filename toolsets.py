@@ -12,7 +12,7 @@ from typing import Dict, List, Any, Set, Optional, Tuple
 _HERMES_CORE_TOOLS = [
     "web_search", "web_extract",
     "terminal", "process_manage",
-    "read_file", "write_file", "patch", "search_files",
+    "read_file", "write_file", "patch", "search_files", "json_query",
     "vision_analyze", "image_generate",
     "skills_list", "skill_view", "skill_manage",
     "browser_navigate", "browser_snapshot", "browser_click",
@@ -125,9 +125,9 @@ TOOLSETS = {
     "file": _ts(
         "File manipulation tools: read, write, patch (with fuzzy matching), and "
         "search (content + files)",
-        ["read_file", "write_file", "patch", "search_files"],
+        ["read_file", "write_file", "patch", "search_files", "json_query"],
     ),
-    "reference": _ts("Read-only local reference lookup", ["read_file", "search_files"]),
+    "reference": _ts("Read-only local reference lookup", ["read_file", "search_files", "json_query"]),
     "tts": _ts("Text-to-speech: convert text to audio with Edge TTS (free), ElevenLabs, OpenAI, or xAI", ["text_to_speech"]),
     "todo": _ts("Task planning and tracking for multi-step work", ["todo_list"]),
     "memory": _ts("Persistent memory across sessions (personal notes + user profile)", ["memory"]),
@@ -209,7 +209,7 @@ TOOLSETS = {
     # lookup plus clarification; everything else (web, terminal, browser, HA, …) stays off.
     "hermes-api-server": _ts(
         "OpenAI-compatible API server with minimal read-only reference and clarification tools",
-        ["read_file", "search_files", "clarify"],
+        ["read_file", "search_files", "json_query", "clarify"],
     ),
     "hermes-cli": _bundle("Full interactive CLI toolset - all default tools plus cronjob management"),
 

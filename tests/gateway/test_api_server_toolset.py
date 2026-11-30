@@ -16,7 +16,7 @@ class TestHermesApiServerToolset:
 
     def test_toolset_only_includes_reference_and_clarify_tools(self):
         tools = resolve_toolset("hermes-api-server")
-        assert set(tools) == {"read_file", "search_files", "clarify"}
+        assert set(tools) == {"read_file", "search_files", "json_query", "clarify"}
 
     def test_toolset_excludes_browser_tools(self):
         tools = resolve_toolset("hermes-api-server")
