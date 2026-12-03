@@ -264,6 +264,29 @@ class TestDeletedProfileTombstone:
         assert leftover_path.read_text(encoding="utf-8") == "keep-me\n"
         assert leftover_path.exists()
 
+    def test_agent_logging_uses_the_building_profile_not_the_first_one(
+        self, profile_env, monkeypatch
+    ):
+        """A dashboard serving many profiles imports run_agent inside the first chatted profile's
+        scope. Deleting that profile must not break agent builds for the others."""
+        import run_agent
+        from types import SimpleNamespace
+        from agent.agent_init import _setup_logging
+
+        first = create_profile("first", no_alias=True, no_skills=True)
+        second = create_profile("second", no_alias=True, no_skills=True)
+        monkeypatch.setattr(run_agent, "_hermes_home", first)
+        _delete("first")
+
+        token = set_hermes_home_override(second)
+        try:
+            _setup_logging(SimpleNamespace(verbose_logging=False))
+        finally:
+            reset_hermes_home_override(token)
+
+        assert not first.exists()
+        assert (second / "logs").is_dir()
+
 
 class TestNamedProfileHome:
     def test_logs_under_named_profile_resolve_to_profile_home(self, tmp_path):
