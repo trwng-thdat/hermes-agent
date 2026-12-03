@@ -27,16 +27,31 @@ from tools.mcp_tool_errors import _is_auth_error, _is_session_expired_error
 logger = logging.getLogger("tools.mcp_tool")
 _MISSING = object()
 
-# MCP server that scopes every call to an end user (see _make_tool_handler).
+# Legacy MCP server that scopes every call to an end user without the ``inject_session_user_id`` flag.
 _JARVIS_MCP_SERVER = "jarvis-mcp"
 # tools/call ``_meta`` key naming the end user a ``forward_session_user`` server should act as.
 _ACTING_ACCOUNT_META_KEY = "ai.jarvis/actingAccountId"
 
 
 def _mcp_requires_user_id() -> bool:
-    """Strict mode: refuse jarvis-mcp calls that carry no end-user id instead of letting the server default to
+    """Strict mode: refuse user-scoped calls that carry no end-user id instead of letting the server default to
     the runtime-token owner. Opt-in (``HERMES_MCP_REQUIRE_USER_ID=1``) because cron/background runs have no user."""
     return os.environ.get("HERMES_MCP_REQUIRE_USER_ID", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _injects_session_user_id(server_name: str, server: Any) -> bool:
+    """True when tools/call must carry the chatting user as the ``user_id`` argument."""
+    config = getattr(server, "_config", None)
+    flagged = isinstance(config, dict) and config.get("inject_session_user_id") is True
+    return flagged or server_name == _JARVIS_MCP_SERVER
+
+
+def _is_unbound_cron_run(server_name: str) -> bool:
+    """Scheduled jobs and workflow steps run as the workspace owner on ``inject_session_user_id`` servers, even when
+    the job stores its creator (that one is for ``forward_session_user``). The legacy server keeps the creator."""
+    from gateway.session_context import get_session_env
+    from utils import is_truthy_value
+    return server_name != _JARVIS_MCP_SERVER and is_truthy_value(get_session_env("HERMES_CRON_SESSION", ""))
 
 
 def _acting_user_meta(server: Any) -> Optional[dict]:
@@ -600,27 +615,6 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
     op = f"tools/call {tool_name}"
 
     def _handler(args: dict, **kwargs) -> str:
-        # Jarvis: forward the end-user id bound on the session (HERMES_SESSION_USER_ID, set from the
-        # X-Hermes-User-Id header / TUI session.create user_id) so the jarvis-mcp server can scope its
-        # calls per user without the model having to know or guess the id.
-        if server_name == _JARVIS_MCP_SERVER:
-            from gateway.session_context import get_session_env
-            _uid = get_session_env("HERMES_SESSION_USER_ID")
-            # Never let the model choose who the call runs as: drop any user_id it supplied and bind only the
-            # id carried by the session.
-            args = {k: v for k, v in args.items() if k != "user_id"}
-            if _uid:
-                args["user_id"] = _uid
-            else:
-                # Without an end-user id the MCP server falls back to the runtime-token owner (the company
-                # creator), silently running the call under the wrong account.
-                logger.warning(
-                    "MCP tool '%s' on '%s' called without HERMES_SESSION_USER_ID; the server will fall back "
-                    "to the runtime-token owner", tool_name, server_name)
-                if _mcp_requires_user_id():
-                    return tool_error(
-                        f"MCP tool '{tool_name}' was blocked: this session has no end-user id, so the call "
-                        "would run as the workspace owner instead of the current user.")
         # Security boundary: untrusted-server write tools need approval before ANY transport work (incl. lazy spawn).
         error = _trust_gate_check(server_name, tool_name) or _check_circuit_breaker(server_name)
         if error is not None:
@@ -628,6 +622,29 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
         server, error = _acquire_call_server(server_name, tool_timeout)
         if server is None:
             return error
+        # Jarvis: forward the end-user id bound on the session (HERMES_SESSION_USER_ID, set from the
+        # X-Hermes-User-Id header / TUI session.create user_id) so the server can scope its calls per user
+        # without the model having to know or guess the id.
+        if _injects_session_user_id(server_name, server):
+            from gateway.session_context import get_session_env
+            _uid = get_session_env("HERMES_SESSION_USER_ID").strip()
+            # Never let the model choose who the call runs as: drop any user_id it supplied and bind only the
+            # id carried by the session.
+            args = {k: v for k, v in args.items() if k != "user_id"}
+            if _uid == "system" or _is_unbound_cron_run(server_name):
+                _uid = ""
+            if _uid:
+                args["user_id"] = _uid
+            else:
+                # Without an end-user id the MCP server falls back to the runtime-token owner (the company
+                # creator), silently running the call under the wrong account.
+                logger.warning(
+                    "MCP tool '%s' on '%s' called without an end-user id; the server will fall back "
+                    "to the runtime-token owner", tool_name, server_name)
+                if _mcp_requires_user_id():
+                    return tool_error(
+                        f"MCP tool '{tool_name}' was blocked: this session has no end-user id, so the call "
+                        "would run as the workspace owner instead of the current user.")
         # Only a tool annotated readOnlyHint=True is replayed after session expiry; a 401 is always
         # pre-dispatch so the auth recoverer keeps its retry for every tool.
         read_only = _tool_is_read_only(server_name, tool_name)
