@@ -104,6 +104,46 @@ class TestOpenRouter:
         assert agent._anthropic_prompt_cache_policy() == (False, False)
 
 
+class TestJarvisGateway:
+    """AI-Claw's Jarvis gateway relays Claude on the OpenAI wire and honours envelope markers."""
+
+    def test_claude_on_jarvis_caches_with_envelope_layout(self):
+        agent = _make_agent(
+            provider="openai-api",
+            base_url="https://llm-api.jarvis.cx/v1",
+            api_mode="chat_completions",
+            model="claude-haiku-5.5-jarvis",
+        )
+        assert agent._anthropic_prompt_cache_policy() == (True, False)
+
+    def test_non_claude_on_jarvis_does_not_cache(self):
+        agent = _make_agent(
+            provider="openai-api",
+            base_url="https://llm-api.jarvis.cx/v1",
+            api_mode="chat_completions",
+            model="qwen3.6-35b-a3b",
+        )
+        assert agent._anthropic_prompt_cache_policy() == (False, False)
+
+    def test_claude_on_jarvis_responses_wire_does_not_cache(self):
+        agent = _make_agent(
+            provider="openai-api",
+            base_url="https://llm-api.jarvis.cx/v1",
+            api_mode="codex_responses",
+            model="claude-haiku-5.5-jarvis",
+        )
+        assert agent._anthropic_prompt_cache_policy() == (False, False)
+
+    def test_lookalike_host_does_not_cache(self):
+        agent = _make_agent(
+            provider="openai-api",
+            base_url="https://jarvis.cx.attacker.test/v1",
+            api_mode="chat_completions",
+            model="claude-haiku-5.5-jarvis",
+        )
+        assert agent._anthropic_prompt_cache_policy() == (False, False)
+
+
 class TestKimiMoonshotOnOpenRouter:
     """Kimi/Moonshot on OpenRouter honour envelope-layout cache_control (#25970)."""
 

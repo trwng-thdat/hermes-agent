@@ -1641,6 +1641,10 @@ def anthropic_prompt_cache_policy(
     is_openrouter = base_url_host_matches(eff_base_url, "openrouter.ai")
     # Nous Portal proxies to OpenRouter; treat as OpenRouter-equivalent for cache layout.
     is_nous_portal = base_url_host_matches(eff_base_url, "nousresearch.com")
+    # The Jarvis LLM gateway (llm-api.jarvis.cx, AI-Claw's managed `openai-api` route) relays
+    # Claude like OpenRouter: it keeps part-level cache_control, tool parts included, and reports
+    # cache_read/creation in usage. Unmarked, Claude there caches nothing (0 read on every turn).
+    is_jarvis = base_url_host_matches(eff_base_url, "jarvis.cx")
     is_anthropic_wire = eff_api_mode == "anthropic_messages"
     is_native_anthropic = is_anthropic_wire and (
         eff_provider == "anthropic" or base_url_hostname(eff_base_url) == "api.anthropic.com"
@@ -1684,6 +1688,8 @@ def anthropic_prompt_cache_policy(
     # Envelope layout is OpenAI-wire only; Portal Claude on native Messages must fall through to the
     # anthropic_messages branch (inner-block markers) or it serves 0% cache hits.
     if (is_openrouter or is_nous_portal) and (is_claude or is_kimi) and not is_anthropic_wire:
+        return True, False
+    if is_jarvis and is_claude and eff_api_mode == "chat_completions":
         return True, False
     # Nous Portal Qwen takes the envelope path too; the alibaba-family check below only matches
     # provider=opencode/alibaba and would leave Portal traffic uncached.
