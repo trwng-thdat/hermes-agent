@@ -1253,6 +1253,70 @@ class TestAnthropicStreamCallbacks:
         assert "eager_input_streaming" not in seen_tools[0][0]
         assert seen_tools[1][0]["eager_input_streaming"] is False
 
+    def test_anthropic_non_string_key_in_tool_json_retries_with_buffered_tool_input(self):
+        """claude-haiku emitted tool args with an unquoted key, so jiter raised ``key must be a
+        string`` before any text was delivered. Every jiter parse kind is the same model/wire
+        failure as ``expected value``: retry with buffered args instead of ending the turn."""
+        from run_agent import AIAgent
+
+        agent = AIAgent(
+            api_key="test-key",
+            base_url="https://api.anthropic.com",
+            model="claude-haiku-4-5",
+            quiet_mode=True,
+            skip_context_files=True,
+            skip_memory=True,
+        )
+        agent.api_mode = "anthropic_messages"
+        agent._interrupt_requested = False
+
+        malformed = _AnthropicEventStream(
+            [SimpleNamespace(type="content_block_start", content_block=SimpleNamespace(type="tool_use", name="workflow_create"))],
+            ValueError("key must be a string at line 1 column 2308"),
+        )
+        repaired_message = SimpleNamespace(
+            content=[SimpleNamespace(type="tool_use", name="workflow_create", input={"name": "Test"})],
+            stop_reason="tool_use",
+        )
+        good_stream = MagicMock()
+        good_stream.__enter__ = MagicMock(return_value=good_stream)
+        good_stream.__exit__ = MagicMock(return_value=False)
+        good_stream.__iter__ = MagicMock(return_value=iter([]))
+        good_stream.get_final_message.return_value = repaired_message
+
+        seen_tools = []
+
+        def _stream(**kwargs):
+            seen_tools.append([dict(t) for t in kwargs["tools"]])
+            return malformed if len(seen_tools) == 1 else good_stream
+
+        agent._anthropic_client = MagicMock()
+        agent._anthropic_client.messages.stream.side_effect = _stream
+        agent._create_request_anthropic_client = lambda *a, **k: agent._anthropic_client
+        tools = [{"name": "workflow_create", "input_schema": {"type": "object"}}]
+
+        response = agent._interruptible_streaming_api_call({"model": agent.model, "tools": tools})
+
+        assert response is repaired_message
+        assert len(seen_tools) == 2
+        assert seen_tools[1][0]["eager_input_streaming"] is False
+
+    @pytest.mark.parametrize("message, expected", [
+        ("key must be a string at line 1 column 2308", True),
+        ("expected value at line 1 column 11", True),
+        ("expected ident at line 1 column 149", True),
+        ("expected `:` at line 1 column 6", True),
+        ("trailing comma at line 1 column 8", True),
+        ("control character (\\u0000-\\u001F) found while parsing a string at line 1 column 8", True),
+        # json.JSONDecodeError's wording, and ordinary local ValueErrors, are not jiter frames.
+        ("Expecting value: line 1 column 1 (char 0)", False),
+        ("invalid local request shape", False),
+    ])
+    def test_provider_stream_parse_message_matches_jiter_errors_only(self, message, expected):
+        from agent.api_error_summary import is_provider_stream_parse_message
+
+        assert is_provider_stream_parse_message(message) is expected
+
     def test_anthropic_partial_tool_names_do_not_survive_into_next_attempt(self):
         """A tool name from an attempt that died before any text is attempt-local: when the
         retry streams plain text and then drops, the partial stub must not blame ``old_tool``

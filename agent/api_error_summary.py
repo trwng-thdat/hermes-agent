@@ -10,9 +10,17 @@ from typing import Any, Dict, Optional
 
 from agent.redact import redact_sensitive_text
 
-# Substrings of the plain ``ValueError`` the Anthropic SDK raises for a malformed event-stream
-# frame (wire trouble, not local validation). Read by ``AIAgent._is_provider_stream_parse_error``.
-PROVIDER_STREAM_PARSE_MARKERS = ("expected ident at line", "expected value at line")
+# The plain ``ValueError`` the Anthropic SDK raises when jiter (its partial-JSON parser) chokes on a
+# streamed frame or on tool-call args the model emitted malformed: wire/model trouble, not local
+# validation. jiter formats every kind ("expected value", "key must be a string", "expected `:`",
+# "trailing comma", "invalid escape"…) as "<kind> at line N column M", so match that suffix rather
+# than list kinds. ``json.JSONDecodeError`` (": line N column M (char K)") is excluded by type upstream.
+_PROVIDER_STREAM_PARSE_RE = re.compile(r"\S at line \d+ column \d+$")
+
+
+def is_provider_stream_parse_message(text: str) -> bool:
+    """True when ``text`` has jiter's parse-error shape. Read by ``AIAgent._is_provider_stream_parse_error``."""
+    return bool(_PROVIDER_STREAM_PARSE_RE.search(str(text).strip()))
 
 
 # Offline DNS failures are wrapped in a generic "Connection error" by SDKs — inspect the chain.
@@ -147,7 +155,7 @@ class ApiErrorSummaryMixin:
                 )
             current = current.__cause__ or current.__context__
 
-        if isinstance(error, ValueError) and any(marker in raw.lower() for marker in PROVIDER_STREAM_PARSE_MARKERS):
+        if isinstance(error, ValueError) and is_provider_stream_parse_message(raw):
             return f"Malformed provider streaming response: {raw[:300]}"
 
         prefix = _http_prefix(error)
