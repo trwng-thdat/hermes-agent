@@ -332,3 +332,12 @@ class TestAnnotationCaptureAtDiscovery:
         assert _mcp_registration._annotation_read_only_hint(
             SimpleNamespace()
         ) is False
+
+    def test_sdk_snake_case_annotations_supported(self):
+        """mcp 2.x ToolAnnotations exposes the hint as ``read_only_hint``, not ``readOnlyHint``."""
+        from mcp.types import ToolAnnotations
+
+        read = ToolAnnotations.model_validate({"readOnlyHint": True})
+        write = ToolAnnotations.model_validate({"readOnlyHint": False})
+        assert _mcp_registration._annotation_read_only_hint(SimpleNamespace(annotations=read)) is True
+        assert _mcp_registration._annotation_read_only_hint(SimpleNamespace(annotations=write)) is False

@@ -354,7 +354,15 @@ def _rewrite_execute_code(td: Dict[str, Any], available: set) -> Optional[Dict[s
     # Without this, the model sees "web_search is available in execute_code" even when the API key isn't
     # configured or the toolset is disabled (#560-discord).
     from tools.code_execution_tool import SANDBOX_ALLOWED_TOOLS, build_execute_code_schema, _get_execution_mode
-    return _fn_def(build_execute_code_schema(SANDBOX_ALLOWED_TOOLS & available, mode=_get_execution_mode()))
+    # Read-only MCP tools from code_execution.mcp_tools are checked against the registry, not
+    # *available*: Tool Search defers MCP tools out of the model-facing set (tools/code_execution_mcp.py).
+    try:
+        from tools.code_execution_mcp import sandbox_mcp_tools
+        mcp_tools = set(sandbox_mcp_tools())
+    except Exception:
+        mcp_tools = set()
+    return _fn_def(build_execute_code_schema((SANDBOX_ALLOWED_TOOLS & available) | mcp_tools,
+                                             mode=_get_execution_mode()))
 
 
 def _discord_rewriter(schema_fn_name: str):
