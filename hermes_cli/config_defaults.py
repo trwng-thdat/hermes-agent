@@ -1956,6 +1956,15 @@ DEFAULT_CONFIG = {
         # rebound per cell — that runtime boundary is the cross-cell enforcement.
         "kernel_idle_timeout": 1800,
         "max_session_kernels": 4,
+        # "" = run where the terminal runs. "docker" (terminal elsewhere) = execute_code alone runs in
+        # a dedicated container built only from `docker` below: no host mounts, no forwarded env,
+        # network off unless docker.network is true. Tool calls go back to Hermes over file RPC, so
+        # the script never sees tool credentials, and the approval guard treats it as isolated.
+        "backend": "",
+        "docker": {"image": "python:3.12-slim", "network": False, "cpu": 1, "memory": 1024, "disk": 0},
+        # Exact registered MCP tool names (mcp__<server>__<tool>) callable from scripts. Only tools
+        # their server annotated readOnlyHint=true are exposed; others are skipped with a warning.
+        "mcp_tools": [],
     },
     # Tool Search replaces deferred tools in the model-facing array with the
     # tool_search / tool_describe / tool_call bridges and surfaces them on demand.

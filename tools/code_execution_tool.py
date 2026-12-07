@@ -195,10 +195,15 @@ def generate_hermes_tools_module(enabled_tools: List[str],
     """Source of the hermes_tools.py stub module for SANDBOX_ALLOWED_TOOLS ∩ *enabled_tools*.
     ``transport``: ``"uds"`` (local socket client) or ``"file"`` (file RPC, remote backends)."""
     header = _FILE_TRANSPORT_HEADER if transport == "file" else _UDS_TRANSPORT_HEADER
-    return header + "\n".join(
+    source = header + "\n".join(
         f"def {name}({sig}):\n    {doc}\n    return _call({name!r}, {args_expr})\n"
         for name, (sig, doc, args_expr) in sorted(_TOOL_STUBS.items()) if name in set(enabled_tools)
     )
+    mcp_names = [n for n in enabled_tools if n not in _TOOL_STUBS and n.startswith("mcp__")]
+    if mcp_names:
+        from tools.code_execution_mcp import stub_source
+        source += stub_source(mcp_names)
+    return source
 
 
 # ---- Shared helpers section (embedded in both transport headers) ----------
@@ -398,16 +403,71 @@ def _call(tool_name, args):
 
 # ---- Remote execution support (file-based RPC via terminal backend) ----
 
-def _get_or_create_env(task_id: str):
+# Backends ``code_execution.backend`` may select for execute_code alone.
+CODE_EXECUTION_BACKENDS = ("docker",)
+DEFAULT_CODE_DOCKER_IMAGE = "python:3.12-slim"
+# Suffix on the _active_environments key of a sandbox that is not the terminal's own env.
+_CODE_ENV_KEY_SUFFIX = "::code_execution"
+
+
+def _code_env_config() -> Tuple[Dict[str, Any], bool]:
+    """``(config, separate)`` — the env config execute_code runs in. ``code_execution.backend``
+    unset, or equal to the terminal backend: the terminal's own config (``separate`` False, the env
+    is shared with terminal/file tools). Set to ``docker`` while the terminal runs elsewhere: a
+    dedicated container built only from ``code_execution.docker`` — no host mounts, no forwarded
+    env, network off unless ``network: true``. Tool calls reach Hermes over file RPC, so the
+    script never holds the credentials the tools use."""
+    from tools.terminal_tool import _get_env_config
+    config = dict(_get_env_config())
+    cfg = _load_config()
+    backend = str(cfg.get("backend") or "").strip().lower()
+    if not backend or backend == config.get("env_type"):
+        return config, False
+    if backend not in CODE_EXECUTION_BACKENDS:
+        logger.warning("Ignoring code_execution.backend=%r (expected one of %s); using the terminal backend",
+                       backend, CODE_EXECUTION_BACKENDS)
+        return config, False
+    docker = cfg.get("docker") if isinstance(cfg.get("docker"), dict) else {}
+    config.update({
+        "env_type": backend,
+        "docker_image": str(docker.get("image") or DEFAULT_CODE_DOCKER_IMAGE),
+        "docker_network": docker.get("network") is True,
+        "docker_volumes": [], "docker_mount_cwd_to_workspace": False, "host_cwd": None,
+        "docker_forward_env": [], "docker_env": {}, "docker_extra_args": [],
+        "docker_run_as_host_user": False, "docker_persist_across_processes": False,
+        "docker_mount_hermes_files": False,
+        "container_cpu": docker.get("cpu", 1), "container_memory": docker.get("memory", 1024),
+        "container_disk": docker.get("disk", 0), "container_persistent": False,
+        "cwd": "/root",
+    })
+    return config, True
+
+
+def _code_env_config_safe() -> Tuple[Dict[str, Any], bool]:
+    """:func:`_code_env_config` for schema building, which runs at import: never raises."""
+    try:
+        return _code_env_config()
+    except Exception:
+        logger.debug("Could not resolve the execute_code backend for the schema", exc_info=True)
+        return {}, False
+
+
+def _get_or_create_env(task_id: str, config: Optional[Dict[str, Any]] = None, separate: bool = False):
     """``(env, env_type)`` — the environment the terminal/file tools share for *task_id*, created on
-    first use (same double-checked per-task lock pattern as file_tools._get_file_ops)."""
+    first use (same double-checked per-task lock pattern as file_tools._get_file_ops). *config* /
+    *separate* come from :func:`_code_env_config`: a separate sandbox gets its own cache key, so the
+    terminal and file tools never land in it and it never inherits their env."""
     from tools.terminal_tool_backends import _container_config_from_config, _create_environment, _ssh_config_from_config
     from tools.terminal_tool import (
         _active_environments, _env_lock, _get_env_config, _last_activity,
         _start_cleanup_thread, _creation_locks, _creation_locks_lock, _task_env_overrides,
         _resolve_container_task_id, _resolve_task_host_cwd, _is_container_backend, _select_image,
     )
+    if config is None:
+        config, separate = _get_env_config(), False
     effective_task_id = _resolve_container_task_id(task_id)
+    if separate:
+        effective_task_id += _CODE_ENV_KEY_SUFFIX
     def _cached():
         with _env_lock:
             env = _active_environments.get(effective_task_id)
@@ -416,16 +476,15 @@ def _get_or_create_env(task_id: str):
         return env
     env = _cached()
     if env is not None:
-        return env, _get_env_config()["env_type"]
+        return env, config["env_type"]
     with _creation_locks_lock:
         task_lock = _creation_locks.setdefault(effective_task_id, threading.Lock())
     with task_lock:
         env = _cached()
         if env is not None:
-            return env, _get_env_config()["env_type"]
-        config = _get_env_config()
+            return env, config["env_type"]
         env_type = config["env_type"]
-        overrides = _task_env_overrides.get(effective_task_id, {})
+        overrides = {} if separate else _task_env_overrides.get(effective_task_id, {})
         container_config = None
         if _is_container_backend(env_type):
             # Shared shaper: execute_code's own key subset dropped docker_extra_args / docker_forward_env /
@@ -439,7 +498,8 @@ def _get_or_create_env(task_id: str):
             ssh_config=_ssh_config_from_config(config) if env_type == "ssh" else None,
             container_config=container_config,
             local_config={"persistent": config.get("local_persistent", False)} if env_type == "local" else None,
-            task_id=effective_task_id, host_cwd=_resolve_task_host_cwd(config, task_id),
+            task_id=effective_task_id,
+            host_cwd=None if separate else _resolve_task_host_cwd(config, task_id),
         )
         with _env_lock:
             _active_environments[effective_task_id] = env
@@ -554,8 +614,22 @@ def _finish_remote_kernel_result(kernel_result: Dict[str, Any], *,
 
 
 def _sandbox_tools_for(enabled_tools: Optional[List[str]]) -> frozenset:
-    """Enabled ∩ SANDBOX_ALLOWED_TOOLS, or every sandbox tool when the intersection is empty."""
-    return frozenset(SANDBOX_ALLOWED_TOOLS & set(enabled_tools or ())) or SANDBOX_ALLOWED_TOOLS
+    """Enabled ∩ SANDBOX_ALLOWED_TOOLS (every sandbox tool when the intersection is empty), plus the
+    read-only MCP tools named in ``code_execution.mcp_tools`` (tools/code_execution_mcp.py). This set
+    is both the stub list and the RPC allow-list, so a tool outside it cannot be called."""
+    enabled = frozenset(SANDBOX_ALLOWED_TOOLS & set(enabled_tools or ()))
+    try:
+        from tools.code_execution_mcp import sandbox_mcp_tools
+        mcp = frozenset(sandbox_mcp_tools())
+    except Exception:
+        logger.warning("Could not resolve code_execution.mcp_tools; sandbox gets built-in tools only",
+                       exc_info=True)
+        mcp = frozenset()
+    # The everything-fallback is for callers that pass no tool list. A session whose list holds no
+    # built-in sandbox tool but has MCP tools configured must not gain terminal/file access via RPC.
+    if not enabled and not (enabled_tools and mcp):
+        enabled = SANDBOX_ALLOWED_TOOLS
+    return enabled | mcp
 
 
 def _run_remote_per_call(env, env_type: str, code: str, effective_task_id: str,
@@ -618,14 +692,15 @@ def _run_remote_per_call(env, env_type: str, code: str, effective_task_id: str,
 
 
 def _execute_remote(code: str, task_id: Optional[str], enabled_tools: Optional[List[str]],
-                    reset: bool = False) -> str:
+                    reset: bool = False, env_config: Optional[Dict[str, Any]] = None,
+                    separate_env: bool = False) -> str:
     """Run code on the remote terminal backend: the owner's persistent remote session kernel
     (tools/code_kernel_remote.py) first, else the per-call script ship — the fail-open route when
     a kernel cannot be spawned and the only route for hosts that cannot sustain a background process."""
     _cfg = _load_config()
     timeout, max_tool_calls = _cfg.get("timeout", DEFAULT_TIMEOUT), _cfg.get("max_tool_calls", DEFAULT_MAX_TOOL_CALLS)
     sandbox_tools, effective_task_id = _sandbox_tools_for(enabled_tools), task_id or "default"
-    env, env_type = _get_or_create_env(effective_task_id)
+    env, env_type = _get_or_create_env(effective_task_id, env_config, separate_env)
     exec_start = time.monotonic()
     try:
         py_check = env.execute("command -v python3 >/dev/null 2>&1 && echo OK", cwd="/", timeout=15)
@@ -723,8 +798,10 @@ def execute_code(
                 "it could complete (SIGTERM propagates to child processes). "
                 "Run the lifecycle command from a shell outside the gateway."
             )
-    from tools.terminal_tool import _get_env_config, _docker_has_host_access
-    _env_config = _get_env_config()
+    from tools.terminal_tool import _docker_has_host_access
+    # code_execution.backend may move execute_code alone into a container (_code_env_config); the
+    # guard below then sees that container, so an isolated one takes the container fast-path.
+    _env_config, _separate_env = _code_env_config()
     env_type = _env_config["env_type"]
     # Arbitrary Python never passes through terminal()/DANGEROUS_PATTERNS, so guard the whole
     # script before either dispatch path spawns it — in this (tool-executor) thread, which holds
@@ -741,7 +818,8 @@ def execute_code(
         from tools.interrupt import clear_current_thread_interrupt
         clear_current_thread_interrupt()
     if env_type != "local":
-        return _execute_remote(code, task_id, enabled_tools, reset=bool(reset))
+        return _execute_remote(code, task_id, enabled_tools, reset=bool(reset),
+                               env_config=_env_config, separate_env=_separate_env)
     from tools.interrupt import is_interrupted as _is_interrupted
     # Session kernels are always on locally (one interpreter per conversation); the guards above
     # already ran for this cell, and the kernel path shares env builder, RPC server and redaction.
@@ -843,10 +921,24 @@ def build_execute_code_schema(enabled_sandbox_tools: set = None,
     if mode is None:
         mode = _get_execution_mode()
     tool_lines = "\n".join(doc for name, doc in _TOOL_DOC_LINES if name in enabled_sandbox_tools)
+    mcp_names = sorted(n for n in enabled_sandbox_tools if n.startswith("mcp__"))
+    if mcp_names:
+        from tools.code_execution_mcp import schema_doc
+        mcp_doc = schema_doc(mcp_names)
+        tool_lines = f"{tool_lines}\n\n{mcp_doc}" if tool_lines and mcp_doc else (tool_lines or mcp_doc)
     import_examples = [n for n in ("web_search", "terminal") if n in enabled_sandbox_tools]
     import_examples = import_examples or sorted(enabled_sandbox_tools)[:2]
     import_str = ", ".join(import_examples) + ", ..." if import_examples else "..."
-    if mode == "strict":
+    _code_cfg, _separate = _code_env_config_safe()
+    if _separate:
+        cwd_note = (
+            f"Scripts run in an isolated {_code_cfg['env_type']} container ({_code_cfg['docker_image']}): "
+            "stdlib only, no host files"
+            + ("" if _code_cfg.get("docker_network") else ", no network")
+            + ". Only the tools listed above reach outside; anything you print returns to you, "
+            "so print a short summary, not raw tool results."
+        )
+    elif mode == "strict":
         cwd_note = (
             "Scripts run in their own temp dir, not the session's CWD — use absolute paths "
             "(os.path.expanduser('~/.hermes/.env')) or terminal()/read_file() for user files."
