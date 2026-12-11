@@ -1,0 +1,125 @@
+"""Antigravity ACP provider: agy's own agent stays passive, Hermes tools go through the bridge."""
+
+from __future__ import annotations
+
+import io
+import json
+import unittest
+from unittest.mock import patch
+
+from providers import get_provider_profile
+
+
+class _FakeProcess:
+    def __init__(self) -> None:
+        self.stdin = io.StringIO()
+
+
+def _client(**kwargs):
+    return get_provider_profile("antigravity-acp").create_client(acp_cwd="/tmp", **kwargs)
+
+
+class AntigravityACPProfileTests(unittest.TestCase):
+    def test_profile_is_an_external_process_acp_provider(self) -> None:
+        profile = get_provider_profile("antigravity-acp")
+        self.assertEqual(profile.auth_type, "external_process")
+        self.assertEqual(profile.base_url, "acp://antigravity")
+        self.assertEqual(profile.process_command, "agy")
+        self.assertEqual(profile.process_args[0], "acp")
+        self.assertNotIn("--dangerously-skip-permissions", profile.process_args)
+        self.assertIn("gemini-4-hydrogen", profile.fallback_models)
+
+    def test_does_not_claim_the_community_plugin_aliases(self) -> None:
+        aliases = get_provider_profile("antigravity-acp").aliases
+        self.assertNotIn("antigravity", aliases)
+        self.assertNotIn("agy", aliases)
+
+    def test_command_and_args_can_be_overridden(self) -> None:
+        env = {"HERMES_ANTIGRAVITY_ACP_COMMAND": "/opt/agy", "HERMES_ANTIGRAVITY_ACP_ARGS": "acp --stdio"}
+        with patch.dict("os.environ", env):
+            client = get_provider_profile("antigravity-acp").create_client(acp_cwd="/tmp")
+        self.assertEqual(client._acp_command, "/opt/agy")
+        self.assertEqual(client._acp_args, ["acp", "--stdio"])
+
+    def test_defaults_to_an_empty_scratch_workspace(self) -> None:
+        client = get_provider_profile("antigravity-acp").create_client()
+        self.assertIn("hermes-antigravity-acp-", client._acp_cwd)
+
+
+class AntigravityACPClientTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.client = _client()
+
+    def _dispatch(self, message: dict) -> dict:
+        process = _FakeProcess()
+        handled = self.client._handle_server_message(
+            message, process=process, cwd="/tmp", text_parts=[], reasoning_parts=[])
+        self.assertTrue(handled)
+        return json.loads(process.stdin.getvalue().strip())
+
+    def test_rejects_permission_requests_with_the_reject_option(self) -> None:
+        response = self._dispatch({
+            "jsonrpc": "2.0", "id": 7, "method": "session/request_permission",
+            "params": {"options": [
+                {"optionId": "allow", "kind": "allow_once"},
+                {"optionId": "no", "kind": "reject_once"},
+            ]},
+        })
+        self.assertEqual(response["result"], {"outcome": {"outcome": "selected", "optionId": "no"}})
+
+    def test_cancels_permission_requests_without_a_reject_option(self) -> None:
+        response = self._dispatch({
+            "jsonrpc": "2.0", "id": 8, "method": "session/request_permission",
+            "params": {"options": [{"optionId": "allow", "kind": "allow_once"}]},
+        })
+        self.assertEqual(response["result"], {"outcome": {"outcome": "cancelled"}})
+
+    def test_refuses_file_and_terminal_requests(self) -> None:
+        for method in ("fs/read_text_file", "fs/write_text_file", "terminal/create"):
+            response = self._dispatch({"jsonrpc": "2.0", "id": 9, "method": method, "params": {"path": "/tmp/x"}})
+            self.assertEqual(response["error"]["code"], -32601)
+
+    def test_collects_message_chunks(self) -> None:
+        text_parts: list[str] = []
+        process = _FakeProcess()
+        self.client._handle_server_message(
+            {"jsonrpc": "2.0", "method": "session/update", "params": {"update": {
+                "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "PONG"}}}},
+            process=process, cwd="/tmp", text_parts=text_parts, reasoning_parts=[])
+        self.assertEqual(text_parts, ["PONG"])
+        self.assertEqual(process.stdin.getvalue(), "")
+
+    def test_prompt_forbids_native_tools_and_lists_hermes_tools(self) -> None:
+        tools = [{"type": "function", "function": {"name": "web_search", "parameters": {"type": "object"}}}]
+        with patch.object(self.client, "_run_prompt", return_value=("hi", "")) as run:
+            self.client._create_chat_completion(
+                model="antigravity-acp", messages=[{"role": "user", "content": "hello"}], tools=tools)
+        prompt = run.call_args.args[0]
+        self.assertIn("Never use your own built-in tools", prompt)
+        self.assertIn("web_search", prompt)
+        self.assertIn("User:\nhello", prompt)
+        self.assertIsNone(run.call_args.kwargs["model"])
+
+    def test_passes_a_real_model_through(self) -> None:
+        with patch.object(self.client, "_run_prompt", return_value=("hi", "")) as run:
+            self.client._create_chat_completion(model="gemini-4-hydrogen", messages=[{"role": "user", "content": "x"}])
+        self.assertEqual(run.call_args.kwargs["model"], "gemini-4-hydrogen")
+
+    def test_tool_call_blocks_become_tool_calls(self) -> None:
+        reply = ('<tool_call>{"id":"c1","type":"function","function":{"name":"web_search",'
+                 '"arguments":"{\\"q\\":\\"x\\"}"}}</tool_call>')
+        with patch.object(self.client, "_run_prompt", return_value=(reply, "")):
+            completion = self.client._create_chat_completion(model=None, messages=[{"role": "user", "content": "x"}])
+        choice = completion.choices[0]
+        self.assertEqual(choice.finish_reason, "tool_calls")
+        self.assertEqual(choice.message.tool_calls[0].function.name, "web_search")
+
+    def test_missing_cli_names_antigravity(self) -> None:
+        client = _client(acp_command="/nonexistent/agy-missing")
+        with self.assertRaises(RuntimeError) as ctx:
+            client._spawn()
+        self.assertIn("Antigravity", str(ctx.exception))
+
+
+if __name__ == "__main__":
+    unittest.main()
