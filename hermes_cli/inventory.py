@@ -314,8 +314,10 @@ def _reasoning_catalog_reader(slug: str):
 def _apply_capabilities(rows: list[dict], *, metadata_config: dict | None = None) -> None:
     """Attach ``{model: {fast, reasoning, ...}}`` per row. ``reasoning`` defaults True when the catalog is
     silent (the dial is a no-op on models that ignore it; hiding it from a capable model is worse). A
-    serving aggregator's detail overrides models.dev (adds ``can_disable_reasoning``). ``supported_efforts``
-    is deliberately NOT forwarded — it under-reports levels that work."""
+    serving aggregator's detail overrides models.dev (adds ``can_disable_reasoning``). models.dev's
+    ``supported_efforts`` is deliberately NOT forwarded — it under-reports levels that work; a provider
+    profile that opts in (``advertise_reasoning_efforts``) has its ``supported_reasoning_efforts`` forwarded
+    as ``efforts`` so pickers offer exactly those levels."""
     from hermes_cli.models import model_supports_fast_mode
 
     try:
@@ -327,6 +329,7 @@ def _apply_capabilities(rows: list[dict], *, metadata_config: dict | None = None
         slug = row.get("slug") or ""
         caps: dict[str, dict[str, Any]] = {}
         read_reasoning_catalog = _reasoning_catalog_reader(slug.lower())
+        declared_efforts = _declared_efforts_reader(slug)
 
         for model in row.get("models") or []:
             reasoning = True
@@ -352,9 +355,34 @@ def _apply_capabilities(rows: list[dict], *, metadata_config: dict | None = None
                 elif detail:
                     entry["can_disable_reasoning"] = not detail.get("mandatory")
 
+            if entry["reasoning"] and declared_efforts is not None:
+                try:
+                    efforts = declared_efforts(model)
+                except Exception:
+                    efforts = None
+                if efforts:
+                    entry["efforts"] = list(efforts)
+
             caps[model] = entry
 
         row["capabilities"] = caps
+
+
+def _declared_efforts_reader(slug: str):
+    """The profile's ``supported_reasoning_efforts`` hook when it opts in to advertising it, else None.
+
+    Opt-in: other profiles use the hook as a wire clamp (often cold-cache ``None``), not as picker truth."""
+    try:
+        from providers import get_provider_profile
+        from providers.base import ProviderProfile
+
+        profile = get_provider_profile(slug) if slug else None
+    except Exception:
+        return None
+    if (profile is None or not getattr(profile, "advertise_reasoning_efforts", False)
+            or type(profile).supported_reasoning_efforts is ProviderProfile.supported_reasoning_efforts):
+        return None
+    return profile.supported_reasoning_efforts
 
 
 # Newest N models per lab an aggregator row features by default (older tail behind search/show-all);

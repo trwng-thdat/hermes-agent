@@ -28,8 +28,6 @@ from agent.copilot_acp_client import (
     _effective_timeout,
     _jsonrpc_error,
     _jsonrpc_result,
-    _legacy_session_model_ids,
-    _model_selection_request,
     _render_message_content,
 )
 
@@ -42,6 +40,7 @@ from .constants import (
     DEFAULT_COMMAND,
     HOME_ENV_VAR,
 )
+from .session_options import remember_thought_levels, selection_requests, session_model_ids
 
 logger = logging.getLogger(__name__)
 
@@ -78,29 +77,6 @@ def format_messages_as_prompt(
     return "\n\n".join(section.strip() for section in sections if section and section.strip())
 
 
-def session_model_ids(session: dict[str, Any]) -> list[str]:
-    """agy's effort variants (``models.availableModels``); its model config option collapses them into one id."""
-    return _legacy_session_model_ids(session) or [
-        v for v in (str(o.get("value") or "").strip() for o in _config_options(session, "model")) if v]
-
-
-def _config_options(session: dict[str, Any], option_id: str) -> list[dict[str, Any]]:
-    option = next((o for o in (session.get("configOptions") or []) if isinstance(o, dict) and o.get("id") == option_id), {})
-    return [o for o in (option.get("options") or []) if isinstance(o, dict)]
-
-
-def model_selection_request(session: dict[str, Any], requested_model: str) -> tuple[str, dict[str, str]] | None:
-    """``session/set_model`` with a variant id (agy switches model and thinking level together);
-    a bare config-option id goes through the shared v1 path."""
-    session_id = str(session.get("sessionId") or "").strip()
-    requested_model = str(requested_model or "").strip()
-    if not session_id or not requested_model:
-        return None
-    if requested_model in _legacy_session_model_ids(session):
-        return "session/set_model", {"sessionId": session_id, "modelId": requested_model}
-    return _model_selection_request(session, requested_model)
-
-
 def _reject_option_id(params: dict[str, Any]) -> str | None:
     options = [o for o in (params.get("options") or []) if isinstance(o, dict)]
     for kind in ("reject_always", "reject_once"):
@@ -125,11 +101,13 @@ class AntigravityACPClient(CopilotACPClient):
 
     def _create_chat_completion(
         self, *, model: str | None = None, messages: list[dict[str, Any]] | None = None, timeout: float | None = None,
-        tools: list[dict[str, Any]] | None = None, tool_choice: Any = None, stream: bool = False, **_: Any,
+        tools: list[dict[str, Any]] | None = None, tool_choice: Any = None, stream: bool = False,
+        reasoning_effort: str | None = None, **_: Any,
     ) -> Any:
         requested = None if model in (None, "", ANTIGRAVITY_ACP_PROVIDER) else model
         prompt_text = format_messages_as_prompt(messages or [], tools=tools, tool_choice=tool_choice)
-        response_text, reasoning = self._run_prompt(prompt_text, timeout_seconds=_effective_timeout(timeout), model=requested)
+        response_text, reasoning = self._run_prompt(
+            prompt_text, timeout_seconds=_effective_timeout(timeout), model=requested, effort=reasoning_effort)
         tool_calls, cleaned_text = extract_tool_calls_from_text(response_text)
         message = SimpleNamespace(
             content=cleaned_text, tool_calls=tool_calls, reasoning=reasoning or None, reasoning_content=reasoning or None,
@@ -145,20 +123,19 @@ class AntigravityACPClient(CopilotACPClient):
 
     def list_models(self, *, timeout_seconds: float = 15.0) -> list[str]:
         with self._session(timeout_seconds, allow_file_requests=False) as (session, _):
+            remember_thought_levels(session)
             return session_model_ids(session)
 
-    def _run_prompt(self, prompt_text: str, *, timeout_seconds: float, model: str | None = None) -> tuple[str, str]:
-        requested_model = str(model or "").strip()
+    def _run_prompt(self, prompt_text: str, *, timeout_seconds: float, model: str | None = None,
+                    effort: str | None = None) -> tuple[str, str]:
         with self._session(timeout_seconds, allow_file_requests=False) as (session, request):
-            if requested_model:
+            remember_thought_levels(session)
+            for method, params in selection_requests(session, model, effort):
                 try:
-                    if (selection := model_selection_request(session, requested_model)) is not None:
-                        request(*selection)
-                    else:
-                        logger.warning("Antigravity ACP does not offer model %r; using the session default.", requested_model)
+                    request(method, params)
                 except Exception as exc:
-                    logger.warning("Antigravity ACP model selection for %r failed; using the session default: %s",
-                                   requested_model, exc)
+                    logger.warning("Antigravity ACP could not set %s=%s; using the session default: %s",
+                                   params.get("configId"), params.get("value"), exc)
             text_parts: list[str] = []
             reasoning_parts: list[str] = []
             prompt = {"sessionId": str(session.get("sessionId") or ""), "prompt": [{"type": "text", "text": prompt_text}]}

@@ -27,8 +27,7 @@ class AntigravityACPProfileTests(unittest.TestCase):
         self.assertEqual(profile.process_command, "agy")
         self.assertEqual(profile.process_args[0], "acp")
         self.assertNotIn("--dangerously-skip-permissions", profile.process_args)
-        self.assertEqual(profile.fallback_models, (
-            "gemini-4-hydrogen-high", "gemini-4-hydrogen-xhigh", "gemini-4-hydrogen-medium", "gemini-4-hydrogen-low"))
+        self.assertEqual(profile.fallback_models, ("gemini-4-hydrogen",))
 
     def test_does_not_claim_the_community_plugin_aliases(self) -> None:
         aliases = get_provider_profile("antigravity-acp").aliases
@@ -96,30 +95,80 @@ class AntigravityACPModelTests(unittest.TestCase):
         client._session = fake
         return client, fake
 
-    def test_lists_the_effort_variants_not_the_collapsed_config_option(self) -> None:
-        client, _ = self._client_with(_SESSION)
-        self.assertEqual(client.list_models(), [
-            "gemini-4-hydrogen-high", "gemini-4-hydrogen-xhigh", "gemini-4-hydrogen-medium", "gemini-4-hydrogen-low"])
+    def _sets(self, fake) -> list[tuple[str, str]]:
+        return [(p["configId"], p["value"]) for m, p in fake.calls if m == "session/set_config_option"]
 
-    def test_falls_back_to_the_config_option_when_no_variants_are_advertised(self) -> None:
-        client, _ = self._client_with({**_SESSION, "models": {}})
+    def test_lists_one_model_not_the_effort_variants(self) -> None:
+        client, _ = self._client_with(_SESSION)
         self.assertEqual(client.list_models(), ["gemini-4-hydrogen"])
 
-    def test_selects_a_variant_with_set_model(self) -> None:
-        client, fake = self._client_with(_SESSION)
-        self.assertEqual(client._run_prompt("hi", timeout_seconds=5, model="gemini-4-hydrogen-low"), ("OK", ""))
-        self.assertEqual(fake.calls[0], ("session/set_model", {"sessionId": "s1", "modelId": "gemini-4-hydrogen-low"}))
-        self.assertEqual(fake.calls[1][0], "session/prompt")
+    def test_maps_each_effort_to_a_thought_level(self) -> None:
+        for effort, level in (("low", "low"), ("medium", "medium"), ("xhigh", "xhigh"),
+                              ("max", "xhigh"), ("ultra", "xhigh"), ("minimal", "low")):
+            client, fake = self._client_with(_SESSION)
+            client._run_prompt("hi", timeout_seconds=5, model="gemini-4-hydrogen", effort=effort)
+            self.assertEqual(self._sets(fake), [("thought_level", level)], effort)
+            self.assertEqual(fake.calls[-1][0], "session/prompt")
 
-    def test_keeps_the_session_default_without_a_model(self) -> None:
+    def test_leaves_agy_default_without_effort_or_when_already_current(self) -> None:
+        for effort in (None, "", "none", "high"):
+            client, fake = self._client_with(_SESSION)
+            client._run_prompt("hi", timeout_seconds=5, model="gemini-4-hydrogen", effort=effort)
+            self.assertEqual([c[0] for c in fake.calls], ["session/prompt"], effort)
+
+    def test_legacy_variant_id_maps_to_model_and_thought_level(self) -> None:
         client, fake = self._client_with(_SESSION)
-        client._run_prompt("hi", timeout_seconds=5, model=None)
-        self.assertEqual([c[0] for c in fake.calls], ["session/prompt"])
+        client._run_prompt("hi", timeout_seconds=5, model="gemini-4-hydrogen-low")
+        self.assertEqual(self._sets(fake), [("thought_level", "low")])
+
+    def test_explicit_effort_wins_over_a_legacy_variant_suffix(self) -> None:
+        client, fake = self._client_with(_SESSION)
+        client._run_prompt("hi", timeout_seconds=5, model="gemini-4-hydrogen-low", effort="xhigh")
+        self.assertEqual(self._sets(fake), [("thought_level", "xhigh")])
 
     def test_skips_an_unknown_model(self) -> None:
         client, fake = self._client_with(_SESSION)
         client._run_prompt("hi", timeout_seconds=5, model="gemini-9")
         self.assertEqual([c[0] for c in fake.calls], ["session/prompt"])
+
+    def test_chat_completion_passes_reasoning_effort_through(self) -> None:
+        client = _client()
+        with patch.object(client, "_run_prompt", return_value=("hi", "")) as run:
+            client._create_chat_completion(model="gemini-4-hydrogen", messages=[{"role": "user", "content": "x"}],
+                                           reasoning_effort="low")
+        self.assertEqual(run.call_args.kwargs["effort"], "low")
+
+    def test_profile_hands_hermes_reasoning_config_to_the_client(self) -> None:
+        profile = get_provider_profile("antigravity-acp")
+        self.assertEqual(profile.build_api_kwargs_extras(reasoning_config={"enabled": True, "effort": "xhigh"}),
+                         ({}, {"reasoning_effort": "xhigh"}))
+        self.assertEqual(profile.build_api_kwargs_extras(reasoning_config={"enabled": False}), ({}, {}))
+        self.assertEqual(profile.build_api_kwargs_extras(reasoning_config=None), ({}, {}))
+
+
+class AntigravityACPEffortPickerTests(unittest.TestCase):
+    def test_declares_agys_four_thinking_levels(self) -> None:
+        profile = get_provider_profile("antigravity-acp")
+        self.assertEqual(profile.supported_reasoning_efforts("gemini-4-hydrogen"), ("low", "medium", "high", "xhigh"))
+
+    def test_declared_levels_follow_what_agy_advertised(self) -> None:
+        from importlib import import_module
+
+        options = import_module(type(get_provider_profile("antigravity-acp")).__module__ + ".session_options")
+        client, fake = _client(), _FakeSession({**_SESSION, "configOptions": [
+            {"id": "thought_level", "options": [{"value": "low"}, {"value": "high"}]}]})
+        client._session = fake
+        self.addCleanup(setattr, options, "_advertised_thought_levels", ())
+        client.list_models()
+        self.assertEqual(get_provider_profile("antigravity-acp").supported_reasoning_efforts(None), ("low", "high"))
+
+    def test_options_capabilities_carry_the_declared_efforts(self) -> None:
+        from hermes_cli.inventory import _apply_capabilities
+
+        rows = [{"slug": "antigravity-acp", "models": ["gemini-4-hydrogen"]}, {"slug": "openai-api", "models": ["gpt-x"]}]
+        _apply_capabilities(rows)
+        self.assertEqual(rows[0]["capabilities"]["gemini-4-hydrogen"]["efforts"], ["low", "medium", "high", "xhigh"])
+        self.assertNotIn("efforts", rows[1]["capabilities"]["gpt-x"])
 
 
 class AntigravityACPClientTests(unittest.TestCase):
