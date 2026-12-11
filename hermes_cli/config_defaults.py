@@ -1965,6 +1965,11 @@ DEFAULT_CONFIG = {
         # Exact registered MCP tool names (mcp__<server>__<tool>) callable from scripts. Only tools
         # their server annotated readOnlyHint=true are exposed; others are skipped with a warning.
         "mcp_tools": [],
+        # Explicit opt-in: MCP tools that change data or message people, callable from scripts with no
+        # readOnlyHint. They share max_write_calls per execution (enforced on the host) and every call
+        # is listed under "writes" in the execute_code result. Scripts can set_dry_run(True) to test.
+        "mcp_write_tools": [],
+        "max_write_calls": 30,
     },
     # Tool Search replaces deferred tools in the model-facing array with the
     # tool_search / tool_describe / tool_call bridges and surfaces them on demand.

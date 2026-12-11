@@ -202,3 +202,83 @@ class TestCodeBackendOverride:
                 for k in [k for k in tt._active_environments if k.endswith(cet._CODE_ENV_KEY_SUFFIX)]:
                     tt._active_environments.pop(k, None)
                     tt._last_activity.pop(k, None)
+
+
+class TestWriteTools:
+    """code_execution.mcp_write_tools: explicit opt-in for tools that change data."""
+
+    def test_write_tool_is_exposed_only_when_listed_as_write(self, mcp_tools):
+        from tools.code_execution_mcp import sandbox_mcp_tools
+        with _cfg(mcp_tools=[READ, WRITE]):
+            assert set(sandbox_mcp_tools()) == {READ}
+        with _cfg(mcp_tools=[READ], mcp_write_tools=[WRITE, "mcp__helpdesk__missing"]):
+            assert set(sandbox_mcp_tools()) == {READ, WRITE}
+            assert WRITE in cet._sandbox_tools_for(["web_search"])
+
+    def test_rpc_runs_a_listed_write_and_logs_it(self, mcp_tools):
+        from tools.code_execution_rpc import _handle_rpc_request, write_log
+        log, calls = [], []
+        with _cfg(mcp_write_tools=[WRITE], max_write_calls=2):
+            allowed = cet._sandbox_tools_for(["web_search"])
+            for i in range(3):
+                out = _handle_rpc_request(
+                    {"tool": WRITE, "args": {"deal_id": f"d{i}"}}, allowed_tools=allowed,
+                    tool_call_counter=[i], max_tool_calls=50,
+                    dispatch=lambda n, a: calls.append(a["deal_id"]) or '{"result": "{\\"ok\\": true}"}',
+                    tool_call_log=log, call_start=0.0, where="test")
+        assert calls == ["d0", "d1"]
+        assert "Write call limit reached (2)" in out
+        writes = write_log(log)
+        assert [w["ok"] for w in writes] == [True, True]
+        assert '"deal_id": "d0"' in writes[0]["args_preview"]
+
+    def test_reads_do_not_use_the_write_budget(self, mcp_tools):
+        from tools.code_execution_rpc import _handle_rpc_request, write_log
+        log = []
+        with _cfg(mcp_tools=[READ], mcp_write_tools=[WRITE], max_write_calls=0):
+            allowed = cet._sandbox_tools_for(["web_search"])
+            out = _handle_rpc_request({"tool": READ, "args": {}}, allowed_tools=allowed, tool_call_counter=[0],
+                                      max_tool_calls=5, dispatch=lambda n, a: "{}", tool_call_log=log,
+                                      call_start=0.0, where="test")
+            blocked = _handle_rpc_request({"tool": WRITE, "args": {}}, allowed_tools=allowed,
+                                          tool_call_counter=[1], max_tool_calls=5,
+                                          dispatch=lambda n, a: "{}", tool_call_log=log,
+                                          call_start=0.0, where="test")
+        assert out == "{}" and "Write call limit reached (0)" in blocked and write_log(log) == []
+
+    def test_write_error_is_recorded(self):
+        from tools.code_execution_mcp import write_result_status
+        assert write_result_status('{"result": "{\\"error\\": \\"Company not found\\"}"}') == \
+            {"ok": False, "error": "Company not found"}
+        assert write_result_status('{"error": "boom"}')["ok"] is False
+        assert write_result_status('{"result": "done"}') == {"ok": True, "error": None}
+
+    def test_write_stub_honours_dry_run(self, mcp_tools):
+        with _cfg(mcp_tools=[READ], mcp_write_tools=[WRITE]):
+            src = cet.generate_hermes_tools_module(["web_search", READ, WRITE], transport="file")
+        ns = {}
+        exec(compile(src, "hermes_tools.py", "exec"), ns)
+        sent = []
+        ns["_call"] = lambda tool, args: sent.append(tool) or {"result": '{"ok": true}'}
+        ns["set_dry_run"](True)
+        assert ns["add_crm_deal_note"](deal_id="d1") == {"dry_run": True, "tool": "add_crm_deal_note",
+                                                         "args": {"deal_id": "d1"}}
+        assert ns["get_crm_deal"](deal_id="d1") == {"ok": True}  # reads still run
+        ns["set_dry_run"](False)
+        assert ns["add_crm_deal_note"](deal_id="d1") == {"ok": True}
+        assert sent == [READ, WRITE]
+        assert "WRITE:" in ns["describe"]("add_crm_deal_note")
+
+    def test_schema_marks_write_tools(self, mcp_tools):
+        with _cfg(mcp_tools=[READ], mcp_write_tools=[WRITE], max_write_calls=7):
+            desc = cet.build_execute_code_schema({"web_search", READ, WRITE}, mode="project")["description"]
+        assert "Read-only:" in desc and "Write (run for real; at most 7 write calls" in desc
+        assert desc.index("get_crm_deal(**kwargs)") < desc.index("Write (") < desc.index("add_crm_deal_note(**kwargs)")
+
+    def test_remote_kernel_result_carries_writes(self):
+        out = cet._finish_remote_kernel_result(
+            {"status": "success", "stdout": "done", "tool_calls_made": 1,
+             "writes": [{"tool": WRITE, "args_preview": "{}", "ok": True, "error": None}]},
+            timeout=10, exec_start=0.0)
+        import json
+        assert json.loads(out)["writes"][0]["tool"] == WRITE

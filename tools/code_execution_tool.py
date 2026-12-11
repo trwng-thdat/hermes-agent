@@ -573,6 +573,24 @@ def _remote_failure(exc: BaseException, exec_start: float, tool_calls_made: int)
 _REMOTE_EXIT_STATUS = {124: "timeout", 130: "interrupted"}
 
 
+def _add_writes(result: Dict[str, Any], tool_call_log: list) -> Dict[str, Any]:
+    """Attach the execution's write calls (code_execution.mcp_write_tools) under ``writes`` so the
+    model and the trace see exactly what the script changed, even when the script printed nothing."""
+    from tools.code_execution_rpc import write_log
+    writes = write_log(tool_call_log)
+    if writes:
+        result["writes"] = writes
+    return result
+
+
+def _with_writes(result_json: str, tool_call_log: list) -> str:
+    try:
+        body = json.loads(result_json)
+    except ValueError:
+        return result_json
+    return json.dumps(_add_writes(body, tool_call_log), ensure_ascii=False)
+
+
 def _remote_result(status: str, raw_stdout: str, exec_start: float, fields: Dict[str, Any],
                    kernel: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Common remote reply shape: status, cleaned output, *fields*, duration, optional kernel
@@ -602,9 +620,11 @@ def _finish_remote_kernel_result(kernel_result: Dict[str, Any], *,
         # Same joining shape as the local kernel: stderr and traceback ride in
         # the output under one marker so the model sees the failure inline.
         stdout_text = stdout_text + "\n--- stderr ---\n" + stderr_text + traceback_text
+    fields: Dict[str, Any] = {"tool_calls_made": kernel_result.get("tool_calls_made", 0)}
+    if kernel_result.get("writes"):
+        fields["writes"] = kernel_result["writes"]
     result = _remote_result(kernel_result.get("status", "error"), stdout_text, exec_start,
-                            {"tool_calls_made": kernel_result.get("tool_calls_made", 0)},
-                            kernel=kernel_result.get("kernel", {"remote": True}))
+                            fields, kernel=kernel_result.get("kernel", {"remote": True}))
     if result["status"] == "timeout":
         _apply_timeout(result, f"Cell timed out after {timeout}s; the remote session kernel was "
                                "killed and its state was lost. The next call starts fresh.")
@@ -641,6 +661,7 @@ def _run_remote_per_call(env, env_type: str, code: str, effective_task_id: str,
     quoted_sandbox_dir = shlex.quote(sandbox_dir)
     quoted_rpc_dir = shlex.quote(f"{sandbox_dir}/rpc")
     tool_call_counter, stop_event, rpc_thread = [0], threading.Event(), None
+    tool_call_log: list = []
     try:
         env.execute(f"mkdir -p {quoted_rpc_dir}", cwd="/", timeout=10)
         rpc_token = secrets.token_urlsafe(32)
@@ -652,7 +673,7 @@ def _run_remote_per_call(env, env_type: str, code: str, effective_task_id: str,
         # See #30882.
         rpc_thread = threading.Thread(
             target=propagate_context_to_thread(_rpc_poll_loop), daemon=True,
-            args=(env, f"{sandbox_dir}/rpc", effective_task_id, [], tool_call_counter,
+            args=(env, f"{sandbox_dir}/rpc", effective_task_id, tool_call_log, tool_call_counter,
                   max_tool_calls, sandbox_tools, stop_event, rpc_token))
         rpc_thread.start()
         env_prefix = (f"HERMES_RPC_DIR={quoted_rpc_dir} HERMES_RPC_TOKEN={shlex.quote(rpc_token)} "
@@ -668,7 +689,10 @@ def _run_remote_per_call(env, env_type: str, code: str, effective_task_id: str,
         # Backend exit codes: 124 = timeout wrapper, 130 = SIGINT.
         status = _REMOTE_EXIT_STATUS.get(exit_code, "success")
     except Exception as exc:
-        return _remote_failure(exc, exec_start, tool_call_counter[0])
+        stop_event.set()
+        if rpc_thread is not None:
+            rpc_thread.join(timeout=5)
+        return _with_writes(_remote_failure(exc, exec_start, tool_call_counter[0]), tool_call_log)
     finally:
         stop_event.set()
         if rpc_thread is not None:
@@ -679,6 +703,7 @@ def _run_remote_per_call(env, env_type: str, code: str, effective_task_id: str,
             logger.debug("Failed to clean up remote sandbox %s", sandbox_dir)
     result = _remote_result(status, stdout_text, exec_start,
                             {"exit_code": exit_code, "tool_calls_made": tool_call_counter[0]})
+    _add_writes(result, tool_call_log)
     if status == "timeout":
         _apply_timeout(result, f"Script timed out after {timeout}s and was killed.")
         logger.warning("execute_code (remote) timed out after %ss (limit %ss) with %d tool calls",

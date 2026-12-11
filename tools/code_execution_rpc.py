@@ -51,6 +51,13 @@ def _handle_rpc_request(request: dict, *, allowed_tools: frozenset, tool_call_co
     if tool_call_counter[0] >= max_tool_calls:
         return tool_error(f"Tool call limit reached ({max_tool_calls}). "
                           "No more tool calls allowed in this execution.")
+    is_write = tool_name.startswith("mcp__") and tool_name in _write_tools()
+    if is_write:
+        from tools.code_execution_mcp import max_write_calls
+        budget = max_write_calls()
+        if sum(1 for e in tool_call_log if e.get("write")) >= budget:
+            return tool_error(f"Write call limit reached ({budget}). "
+                              "No more write calls allowed in this execution.")
     if tool_name == "terminal" and isinstance(tool_args, dict):
         for param in _TERMINAL_BLOCKED_PARAMS:
             tool_args.pop(param, None)
@@ -62,9 +69,30 @@ def _handle_rpc_request(request: dict, *, allowed_tools: frozenset, tool_call_co
         logger.error("Tool call failed in %s: %s", where, exc, exc_info=True)
         result = tool_error(str(exc))
     tool_call_counter[0] += 1
-    tool_call_log.append({"tool": tool_name, "args_preview": str(tool_args)[:80],
-                          "duration": round(time.monotonic() - call_start, 2)})
+    entry = {"tool": tool_name, "args_preview": str(tool_args)[:80],
+             "duration": round(time.monotonic() - call_start, 2)}
+    if is_write:
+        from tools.code_execution_mcp import write_result_status
+        entry.update(write=True, args_preview=json.dumps(tool_args, ensure_ascii=False, default=str)[:300],
+                     **write_result_status(result))
+        logger.info("execute_code write %s ok=%s args=%s", tool_name, entry["ok"], entry["args_preview"])
+    tool_call_log.append(entry)
     return result
+
+
+def _write_tools() -> frozenset:
+    try:
+        from tools.code_execution_mcp import write_tool_names
+        return write_tool_names()
+    except Exception:
+        logger.warning("Could not read code_execution.mcp_write_tools", exc_info=True)
+        return frozenset()
+
+
+def write_log(tool_call_log: list) -> list:
+    """The write entries of one execution's call log, for the execute_code result."""
+    return [{k: e.get(k) for k in ("tool", "args_preview", "ok", "error")}
+            for e in tool_call_log if e.get("write")]
 
 
 def _rpc_server_loop(server_sock: socket.socket, task_id: str, tool_call_log: list,

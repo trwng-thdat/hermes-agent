@@ -801,6 +801,9 @@ def _cell_result(kernel: SessionKernel, key: Tuple, status: str, payload: Dict[s
         "kernel": {"mode": "session", "reused": reused,
                    "execution_count": kernel.execution_count, "state_reset": state_reset},
     }
+    from tools.code_execution_rpc import write_log
+    if write_log(kernel.tool_call_log):
+        result["writes"] = write_log(kernel.tool_call_log)
     result.update(stdout_metadata)
     # Cell-side spill (runner clipped before replying): same read_file recipe as the host-side spill.
     cell_spill = str(payload.get("stdout_spill_path", "") or "")
@@ -881,7 +884,9 @@ def _run_cell(kernel: SessionKernel, key: Tuple, code: str, *, task_id: str, chi
                        sandbox_tools=sandbox_tools, max_tool_calls=max_tool_calls)
             assert kernel.proc is not None and kernel.proc.stdin is not None
             # Per-cell tool budget: the RPC loop enforces counter < max; reset without restarting.
+            # The log is per cell too: the write budget and the result's "writes" count this cell only.
             kernel.tool_call_counter[0] = 0
+            del kernel.tool_call_log[:]
             kernel.raw.drain(), kernel.stderr.drain()  # raw output leaked between cells belongs to no cell
             kernel.cell_authority = authority
             kernel.proc.stdin.write((json.dumps({"id": uuid.uuid4().hex, "code": code}) + "\n").encode("utf-8"))
