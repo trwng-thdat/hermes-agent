@@ -2230,7 +2230,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         model_options: Optional[Dict[str, Any]] = None, route: Optional[Dict[str, Any]] = None,
         session_model: Optional[str] = None, confirmed_runtime_lock: bool = False,
         room_dispatch: Optional[Dict[str, Any]] = None,
-        room_execution_policy: Optional[Dict[str, Any]] = None) -> Any:
+        room_execution_policy: Optional[Dict[str, Any]] = None, bare: bool = False) -> Any:
         """Create an AIAgent from the gateway runtime config + platform toolsets.
         ``gateway_session_key`` persists across transcripts (memory scope), unlike ``session_id``;
         ``route`` / ``session_model`` are mutually exclusive; ``confirmed_runtime_lock`` beats the
@@ -2269,6 +2269,14 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             policy = RoomExecutionPolicy.from_mapping(room_execution_policy or {})
             enabled_toolsets = list(policy.enabled_toolsets)
             max_iterations = policy.max_iterations
+        # Jarvis: a ``bare`` run is one plain model call for the calling backend (wiki ingest sends the
+        # whole task in ``instructions`` + ``input`` and forbids tools). No toolsets means no tool
+        # schemas, and with them go the skills index and every tool-guidance block of the system
+        # prompt; context files, memory and the post-turn review are skipped too. The flag only
+        # takes capability away, so any caller may set it.
+        if bare:
+            enabled_toolsets = []
+        ignore_rules = bare or is_truthy_value(os.environ.get("HERMES_IGNORE_RULES"))
         # Reasoning resolves against the model that actually runs (per-model overrides), so only
         # after the precedence chain settles; an explicit request wins.
         if request_reasoning_config is None:
@@ -2296,11 +2304,15 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             "memory_manager": self._memory_sessions.checkout(session_id),
             # Jarvis: HERMES_IGNORE_RULES skips context files (AGENTS.md/.hermes.md/…) and memory
             # injection for the embedded API surface — the calling backend owns that context.
-            "skip_context_files": is_truthy_value(os.environ.get("HERMES_IGNORE_RULES")),
-            "skip_memory": is_truthy_value(os.environ.get("HERMES_IGNORE_RULES"))}
+            "skip_context_files": ignore_rules,
+            "skip_memory": ignore_rules}
+        if bare:
+            agent_kwargs["skip_background_review"] = True
         if request_service_tier is not _REQUEST_OPTION_MISSING:
             agent_kwargs["service_tier"] = request_service_tier
         agent = AIAgent(**agent_kwargs)
+        if bare:
+            agent._bare_run = True  # read when the system prompt is first built (agent/system_prompt.py)
         route_source = (
             "session_model_lock" if confirmed_runtime_lock
             else "session_model_override" if session_override

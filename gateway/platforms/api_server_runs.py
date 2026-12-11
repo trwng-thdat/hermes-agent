@@ -689,6 +689,9 @@ async def _handle_runs(self, request: "web.Request", *, _api_server) -> "web.Res
         agent_kwargs=dict(
             ephemeral_system_prompt=instructions, session_id=session_id, gateway_session_key=gateway_session_key,
             route=route, room_dispatch=room_dispatch, room_execution_policy=room_execution_policy,
+            # Jarvis: ``"bare": true`` asks for a plain model call (see ``_create_agent``). The key is
+            # only passed when set, so every other run is created exactly as before.
+            **({"bare": True} if _api_server._coerce_request_bool(body.get("bare"), default=False) else {}),
             **{k: agent_overrides.get(k) for k in ("requested_model", "requested_provider", "model_options")}),
         request_profile=_api_server._api_request_profile.get(),
         browser_control_principal=_api_server._api_request_browser_control_principal.get(),

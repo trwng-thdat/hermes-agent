@@ -705,6 +705,10 @@ def _post_workspace_parts(agent: Any) -> List[str]:
     """Blocks that follow the worktree-specific context: environment probe
     (config.yaml agent.environment_probe; one line, nothing when clean, skipped
     for remote backends), bot-mode protocol, profile line, platform hint."""
+    # Jarvis: a bare run (api_server ``"bare": true``) is one plain model call. It has no tools to
+    # describe a host or a profile to, and its caller's instructions own the output format.
+    if getattr(agent, "_bare_run", False):
+        return []
     parts: List[str] = []
     if getattr(agent, "_environment_probe", True):
         try:
