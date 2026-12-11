@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import io
+import os
+import shutil
 import json
 import unittest
 from unittest.mock import patch
@@ -266,6 +268,17 @@ class AntigravityACPClientTests(unittest.TestCase):
         with self.assertRaises(RuntimeError) as ctx:
             client._spawn()
         self.assertIn("Antigravity", str(ctx.exception))
+
+    def test_spawn_recreates_a_pruned_workspace(self) -> None:
+        client = get_provider_profile("antigravity-acp").create_client(acp_command="/nonexistent/agy-missing")
+        try:
+            shutil.rmtree(client._acp_cwd)
+            with self.assertRaises(RuntimeError):
+                client._spawn()
+            self.assertTrue(os.path.isdir(client._acp_cwd))
+        finally:
+            client.close()
+            self.assertFalse(os.path.exists(client._acp_cwd))
 
 
 if __name__ == "__main__":

@@ -167,6 +167,7 @@ class AntigravityACPClient(CopilotACPClient):
         return env
 
     def _spawn(self):
+        os.makedirs(self._acp_cwd, exist_ok=True)
         try:
             return super()._spawn()
         except RuntimeError as exc:
