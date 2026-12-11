@@ -1,0 +1,5 @@
+name: antigravity-acp-provider
+kind: model-provider
+version: 1.0.0
+description: Google Antigravity (Gemini on a Google AI plan) via the official agy CLI's ACP server
+author: ai-claw
