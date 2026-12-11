@@ -42,12 +42,34 @@ class AntigravityACPProfileTests(unittest.TestCase):
         self.assertEqual(client._acp_args, ["acp", "--stdio"])
 
     def test_child_keeps_the_real_home_where_agy_signs_in(self) -> None:
-        base = {"HOME": "/data/home", "HERMES_REAL_HOME": "/data"}
         client = get_provider_profile("antigravity-acp").create_client(acp_cwd="/tmp")
-        with patch("agent.copilot_acp_client._build_subprocess_env", return_value=dict(base)):
+        with patch("tools.environments.local.hermes_subprocess_env", return_value={"HOME": "/data/home"}), \
+                patch("hermes_constants.apply_subprocess_home_env",
+                      side_effect=lambda env: env.update(HERMES_REAL_HOME="/data")):
             self.assertEqual(client._subprocess_env()["HOME"], "/data")
             with patch.dict("os.environ", {"HERMES_ANTIGRAVITY_ACP_HOME": "/srv/agy"}):
                 self.assertEqual(client._subprocess_env()["HOME"], "/srv/agy")
+
+    def test_child_env_carries_no_provider_keys(self) -> None:
+        keys = {"OPENAI_API_KEY": "sk-1", "ANTHROPIC_API_KEY": "sk-2", "OPENROUTER_API_KEY": "sk-3",
+                "GEMINI_API_KEY": "g-1"}
+        client = get_provider_profile("antigravity-acp").create_client(acp_cwd="/tmp")
+        with patch.dict("os.environ", keys):
+            env = client._subprocess_env()
+        self.assertFalse(set(keys) & set(env), sorted(set(keys) & set(env)))
+        self.assertIn("PATH", env)
+
+    def test_close_removes_only_its_own_scratch_workspace(self) -> None:
+        import os
+
+        client = get_provider_profile("antigravity-acp").create_client()
+        workspace = client._acp_cwd
+        self.assertTrue(os.path.isdir(workspace))
+        client.close()
+        self.assertFalse(os.path.exists(workspace))
+        given = get_provider_profile("antigravity-acp").create_client(acp_cwd="/tmp")
+        given.close()
+        self.assertTrue(os.path.isdir("/tmp"))
 
     def test_defaults_to_an_empty_scratch_workspace(self) -> None:
         client = get_provider_profile("antigravity-acp").create_client()

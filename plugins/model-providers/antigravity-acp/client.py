@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import shlex
+import shutil
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -92,7 +93,10 @@ class AntigravityACPClient(CopilotACPClient):
     def __init__(self, *, api_key: str | None = None, base_url: str | None = None, acp_command: str | None = None,
                  acp_args: list[str] | None = None, acp_cwd: str | None = None, command: str | None = None,
                  args: list[str] | None = None, **kwargs: Any):
+        # The scratch workspace lands in Hermes' scratch dir (tempfile honours the TMPDIR Hermes exports)
+        # and is removed on close(); a caller-supplied cwd is never touched.
         workspace = acp_cwd or tempfile.mkdtemp(prefix=_WORKSPACE_PREFIX)
+        self._owned_workspace = None if acp_cwd else workspace
         super().__init__(
             api_key=api_key or ANTIGRAVITY_ACP_PROVIDER, base_url=base_url or ANTIGRAVITY_ACP_BASE_URL,
             acp_command=acp_command or command or resolve_command(), acp_args=list(acp_args or args or resolve_args()),
@@ -142,9 +146,21 @@ class AntigravityACPClient(CopilotACPClient):
             request("session/prompt", prompt, text_parts=text_parts, reasoning_parts=reasoning_parts)
             return "".join(text_parts), "".join(reasoning_parts)
 
+    def close(self) -> None:
+        super().close()
+        if workspace := self._owned_workspace:
+            self._owned_workspace = None
+            shutil.rmtree(workspace, ignore_errors=True)
+
     def _subprocess_env(self) -> dict[str, str]:
-        # agy keeps its Google sign-in under the real HOME (~/.gemini), not Hermes' per-profile home.
-        env = super()._subprocess_env()
+        # agy signs in with its own Google OAuth and needs no Hermes credentials: unlike Copilot, the
+        # provider/tool keys are scrubbed (inherit_credentials=False) so agy never sees them.
+        # It keeps that sign-in under the real HOME (~/.gemini), not Hermes' per-profile home.
+        from hermes_constants import apply_subprocess_home_env
+        from tools.environments.local import hermes_subprocess_env
+
+        env = hermes_subprocess_env(inherit_credentials=False)
+        apply_subprocess_home_env(env)
         home = os.getenv(HOME_ENV_VAR, "").strip() or env.get("HERMES_REAL_HOME") or os.path.expanduser("~")
         if home and home != "~":
             env["HOME"] = home
