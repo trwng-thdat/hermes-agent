@@ -27,7 +27,8 @@ class AntigravityACPProfileTests(unittest.TestCase):
         self.assertEqual(profile.process_command, "agy")
         self.assertEqual(profile.process_args[0], "acp")
         self.assertNotIn("--dangerously-skip-permissions", profile.process_args)
-        self.assertIn("gemini-4-hydrogen", profile.fallback_models)
+        self.assertEqual(profile.fallback_models, (
+            "gemini-4-hydrogen-high", "gemini-4-hydrogen-xhigh", "gemini-4-hydrogen-medium", "gemini-4-hydrogen-low"))
 
     def test_does_not_claim_the_community_plugin_aliases(self) -> None:
         aliases = get_provider_profile("antigravity-acp").aliases
@@ -52,6 +53,73 @@ class AntigravityACPProfileTests(unittest.TestCase):
     def test_defaults_to_an_empty_scratch_workspace(self) -> None:
         client = get_provider_profile("antigravity-acp").create_client()
         self.assertIn("hermes-antigravity-acp-", client._acp_cwd)
+
+
+_SESSION = {
+    "sessionId": "s1",
+    "models": {"currentModelId": "gemini-4-hydrogen-high", "availableModels": [
+        {"modelId": "gemini-4-hydrogen-high", "name": "Gemini 4 Hydrogen (High)"},
+        {"modelId": "gemini-4-hydrogen-xhigh", "name": "Gemini 4 Hydrogen (XHigh)"},
+        {"modelId": "gemini-4-hydrogen-medium", "name": "Gemini 4 Hydrogen (Medium)"},
+        {"modelId": "gemini-4-hydrogen-low", "name": "Gemini 4 Hydrogen (Low)"},
+    ]},
+    "configOptions": [
+        {"id": "model", "category": "model", "currentValue": "gemini-4-hydrogen",
+         "options": [{"value": "gemini-4-hydrogen", "name": "Gemini 4 Hydrogen"}]},
+        {"id": "thought_level", "category": "thought_level", "currentValue": "high",
+         "options": [{"value": v} for v in ("low", "medium", "high", "xhigh")]},
+    ],
+}
+
+
+class _FakeSession:
+    def __init__(self, session: dict) -> None:
+        self.session, self.calls = session, []
+
+    def __call__(self, timeout_seconds, *, allow_file_requests=True):
+        import contextlib
+
+        @contextlib.contextmanager
+        def ctx():
+            def request(method, params, *, text_parts=None, reasoning_parts=None):
+                self.calls.append((method, params))
+                if text_parts is not None:
+                    text_parts.append("OK")
+                return {}
+            yield self.session, request
+        return ctx()
+
+
+class AntigravityACPModelTests(unittest.TestCase):
+    def _client_with(self, session: dict):
+        client, fake = _client(), _FakeSession(session)
+        client._session = fake
+        return client, fake
+
+    def test_lists_the_effort_variants_not_the_collapsed_config_option(self) -> None:
+        client, _ = self._client_with(_SESSION)
+        self.assertEqual(client.list_models(), [
+            "gemini-4-hydrogen-high", "gemini-4-hydrogen-xhigh", "gemini-4-hydrogen-medium", "gemini-4-hydrogen-low"])
+
+    def test_falls_back_to_the_config_option_when_no_variants_are_advertised(self) -> None:
+        client, _ = self._client_with({**_SESSION, "models": {}})
+        self.assertEqual(client.list_models(), ["gemini-4-hydrogen"])
+
+    def test_selects_a_variant_with_set_model(self) -> None:
+        client, fake = self._client_with(_SESSION)
+        self.assertEqual(client._run_prompt("hi", timeout_seconds=5, model="gemini-4-hydrogen-low"), ("OK", ""))
+        self.assertEqual(fake.calls[0], ("session/set_model", {"sessionId": "s1", "modelId": "gemini-4-hydrogen-low"}))
+        self.assertEqual(fake.calls[1][0], "session/prompt")
+
+    def test_keeps_the_session_default_without_a_model(self) -> None:
+        client, fake = self._client_with(_SESSION)
+        client._run_prompt("hi", timeout_seconds=5, model=None)
+        self.assertEqual([c[0] for c in fake.calls], ["session/prompt"])
+
+    def test_skips_an_unknown_model(self) -> None:
+        client, fake = self._client_with(_SESSION)
+        client._run_prompt("hi", timeout_seconds=5, model="gemini-9")
+        self.assertEqual([c[0] for c in fake.calls], ["session/prompt"])
 
 
 class AntigravityACPClientTests(unittest.TestCase):

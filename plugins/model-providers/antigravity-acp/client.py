@@ -9,6 +9,7 @@ session runs in an empty scratch directory so agy's workspace sees nothing.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import shlex
 import tempfile
@@ -27,6 +28,8 @@ from agent.copilot_acp_client import (
     _effective_timeout,
     _jsonrpc_error,
     _jsonrpc_result,
+    _legacy_session_model_ids,
+    _model_selection_request,
     _render_message_content,
 )
 
@@ -39,6 +42,8 @@ from .constants import (
     DEFAULT_COMMAND,
     HOME_ENV_VAR,
 )
+
+logger = logging.getLogger(__name__)
 
 _WORKSPACE_PREFIX = "hermes-antigravity-acp-"
 _PROMPT_PREAMBLE = (
@@ -71,6 +76,29 @@ def format_messages_as_prompt(
         sections.append("Conversation transcript:\n\n" + "\n\n".join(transcript))
     sections.append("Continue the conversation from the latest user request.")
     return "\n\n".join(section.strip() for section in sections if section and section.strip())
+
+
+def session_model_ids(session: dict[str, Any]) -> list[str]:
+    """agy's effort variants (``models.availableModels``); its model config option collapses them into one id."""
+    return _legacy_session_model_ids(session) or [
+        v for v in (str(o.get("value") or "").strip() for o in _config_options(session, "model")) if v]
+
+
+def _config_options(session: dict[str, Any], option_id: str) -> list[dict[str, Any]]:
+    option = next((o for o in (session.get("configOptions") or []) if isinstance(o, dict) and o.get("id") == option_id), {})
+    return [o for o in (option.get("options") or []) if isinstance(o, dict)]
+
+
+def model_selection_request(session: dict[str, Any], requested_model: str) -> tuple[str, dict[str, str]] | None:
+    """``session/set_model`` with a variant id (agy switches model and thinking level together);
+    a bare config-option id goes through the shared v1 path."""
+    session_id = str(session.get("sessionId") or "").strip()
+    requested_model = str(requested_model or "").strip()
+    if not session_id or not requested_model:
+        return None
+    if requested_model in _legacy_session_model_ids(session):
+        return "session/set_model", {"sessionId": session_id, "modelId": requested_model}
+    return _model_selection_request(session, requested_model)
 
 
 def _reject_option_id(params: dict[str, Any]) -> str | None:
@@ -114,6 +142,28 @@ class AntigravityACPClient(CopilotACPClient):
             model=model or ANTIGRAVITY_ACP_PROVIDER,
         )
         return completion_to_stream_chunks(completion) if stream else completion
+
+    def list_models(self, *, timeout_seconds: float = 15.0) -> list[str]:
+        with self._session(timeout_seconds, allow_file_requests=False) as (session, _):
+            return session_model_ids(session)
+
+    def _run_prompt(self, prompt_text: str, *, timeout_seconds: float, model: str | None = None) -> tuple[str, str]:
+        requested_model = str(model or "").strip()
+        with self._session(timeout_seconds, allow_file_requests=False) as (session, request):
+            if requested_model:
+                try:
+                    if (selection := model_selection_request(session, requested_model)) is not None:
+                        request(*selection)
+                    else:
+                        logger.warning("Antigravity ACP does not offer model %r; using the session default.", requested_model)
+                except Exception as exc:
+                    logger.warning("Antigravity ACP model selection for %r failed; using the session default: %s",
+                                   requested_model, exc)
+            text_parts: list[str] = []
+            reasoning_parts: list[str] = []
+            prompt = {"sessionId": str(session.get("sessionId") or ""), "prompt": [{"type": "text", "text": prompt_text}]}
+            request("session/prompt", prompt, text_parts=text_parts, reasoning_parts=reasoning_parts)
+            return "".join(text_parts), "".join(reasoning_parts)
 
     def _subprocess_env(self) -> dict[str, str]:
         # agy keeps its Google sign-in under the real HOME (~/.gemini), not Hermes' per-profile home.
