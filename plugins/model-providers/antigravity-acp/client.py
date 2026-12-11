@@ -37,6 +37,7 @@ from .constants import (
     COMMAND_ENV_VARS,
     DEFAULT_ARGS,
     DEFAULT_COMMAND,
+    HOME_ENV_VAR,
 )
 
 _WORKSPACE_PREFIX = "hermes-antigravity-acp-"
@@ -113,6 +114,14 @@ class AntigravityACPClient(CopilotACPClient):
             model=model or ANTIGRAVITY_ACP_PROVIDER,
         )
         return completion_to_stream_chunks(completion) if stream else completion
+
+    def _subprocess_env(self) -> dict[str, str]:
+        # agy keeps its Google sign-in under the real HOME (~/.gemini), not Hermes' per-profile home.
+        env = super()._subprocess_env()
+        home = os.getenv(HOME_ENV_VAR, "").strip() or env.get("HERMES_REAL_HOME") or os.path.expanduser("~")
+        if home and home != "~":
+            env["HOME"] = home
+        return env
 
     def _spawn(self):
         try:

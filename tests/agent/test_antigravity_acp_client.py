@@ -41,6 +41,14 @@ class AntigravityACPProfileTests(unittest.TestCase):
         self.assertEqual(client._acp_command, "/opt/agy")
         self.assertEqual(client._acp_args, ["acp", "--stdio"])
 
+    def test_child_keeps_the_real_home_where_agy_signs_in(self) -> None:
+        base = {"HOME": "/data/home", "HERMES_REAL_HOME": "/data"}
+        client = get_provider_profile("antigravity-acp").create_client(acp_cwd="/tmp")
+        with patch("agent.copilot_acp_client._build_subprocess_env", return_value=dict(base)):
+            self.assertEqual(client._subprocess_env()["HOME"], "/data")
+            with patch.dict("os.environ", {"HERMES_ANTIGRAVITY_ACP_HOME": "/srv/agy"}):
+                self.assertEqual(client._subprocess_env()["HOME"], "/srv/agy")
+
     def test_defaults_to_an_empty_scratch_workspace(self) -> None:
         client = get_provider_profile("antigravity-acp").create_client()
         self.assertIn("hermes-antigravity-acp-", client._acp_cwd)

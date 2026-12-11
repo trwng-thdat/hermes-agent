@@ -323,6 +323,10 @@ class CopilotACPClient:
         for proc in procs:
             self._terminate_process(proc)
 
+    def _subprocess_env(self) -> dict[str, str]:
+        """Env for the ACP child; subclasses for other CLIs can adjust it (e.g. where the CLI keeps its sign-in)."""
+        return _build_subprocess_env()
+
     def _create_chat_completion(
         self, *, model: str | None = None, messages: list[dict[str, Any]] | None = None, timeout: float | None = None,
         tools: list[dict[str, Any]] | None = None, tool_choice: Any = None, stream: bool = False, **_: Any,
@@ -359,7 +363,7 @@ class CopilotACPClient:
             # pipes stay intact for the ACP wire.
             proc = subprocess.Popen(
                 [self._acp_command] + self._acp_args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                text=True, encoding='utf-8', errors='replace', bufsize=1, cwd=self._acp_cwd, env=_build_subprocess_env(),
+                text=True, encoding='utf-8', errors='replace', bufsize=1, cwd=self._acp_cwd, env=self._subprocess_env(),
                 creationflags=windows_hide_flags(),
             )
         except FileNotFoundError as exc:
