@@ -20,6 +20,7 @@ def usage_snapshot_document(snapshot) -> dict:
         "source": snapshot.source,
         "title": snapshot.title,
         "plan": snapshot.plan,
+        "account_email": snapshot.account_email,
         "fetched_at": snapshot.fetched_at.isoformat(),
         "windows": [
             {
