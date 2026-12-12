@@ -15,6 +15,7 @@ from hermes_cli import main as hermes_main
 _SNAPSHOT = AccountUsageSnapshot(
     provider="openai-codex", source="usage_api", fetched_at=datetime(2026, 9, 19, 12, 0, tzinfo=timezone.utc),
     plan="Plus",
+    account_email="owner@example.com",
     windows=(
         AccountUsageWindow(label="Session", used_percent=37.0, reset_at=datetime(2026, 9, 19, 21, 0, tzinfo=timezone.utc)),
         AccountUsageWindow(label="Weekly", used_percent=12.5, reset_at=None),
@@ -52,7 +53,8 @@ def test_hermes_usage_json_is_one_stable_document(capsys):
         {"label": "Weekly", "used_percent": 12.5, "resets_at": None, "detail": None},
     ]
     assert doc["details"] == ["You have 1 reset banked - use /usage reset to activate"]
-    assert set(doc) == {"provider", "source", "title", "plan", "fetched_at", "windows", "details", "unavailable_reason"}
+    assert set(doc) == {"provider", "source", "title", "plan", "account_email", "fetched_at", "windows", "details", "unavailable_reason"}
+    assert doc["account_email"] == "owner@example.com"
 
 
 def test_hermes_usage_without_credential_exits_nonzero_with_one_stderr_line(capsys):

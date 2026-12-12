@@ -46,6 +46,7 @@ class AccountUsageSnapshot:
     # Exact decoded provider response body (no headers/credentials) for integrations that need
     # fields Hermes does not normalize yet. Only populated by providers that fetch a JSON body.
     raw: Optional[dict] = None
+    account_email: Optional[str] = None
 
     @property
     def available(self) -> bool:
@@ -401,8 +402,9 @@ def _usage_windows(
     return windows
 
 
-# Published Codex quota windows by ``limit_window_seconds``: 5h session and 7-day weekly.
-_CODEX_WINDOW_LABELS_BY_SECONDS = {18000: "Session", 604800: "Weekly"}
+# Published Codex quota windows by ``limit_window_seconds``: 5h session, 7-day weekly, and the
+# 30-day window the Go plan returns as its only limit.
+_CODEX_WINDOW_LABELS_BY_SECONDS = {18000: "Session", 604800: "Weekly", 2592000: "Monthly"}
 _CODEX_WINDOW_POSITIONAL_LABELS = (("primary_window", "Session"), ("secondary_window", "Weekly"))
 
 
@@ -456,7 +458,7 @@ def _fetch_codex_account_usage(
     elif credits.get("has_credits") and credits.get("unlimited"):
         details.append("Credits balance: unlimited")
     return _snapshot("openai-codex", "usage_api", windows, details, plan=_title_case_slug(payload.get("plan_type")),
-                     raw=payload)
+                     account_email=str(payload.get("email") or "").strip() or None, raw=payload)
 
 
 @dataclass(frozen=True)

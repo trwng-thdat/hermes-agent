@@ -144,6 +144,15 @@ def test_codex_weekly_only_primary_window_is_labeled_weekly(monkeypatch):
     assert [(w.label, w.used_percent) for w in snapshot.windows] == [("Weekly", 1.0)]
 
 
+def test_codex_go_plan_thirty_day_window_is_labeled_monthly(monkeypatch):
+    payload = {"plan_type": "go", "rate_limit": {
+        "primary_window": {"used_percent": 13, "limit_window_seconds": 2592000},
+        "secondary_window": None,
+    }}
+    snapshot, _ = _explicit_creds_snapshot(monkeypatch, payload)
+    assert [(w.label, w.used_percent) for w in snapshot.windows] == [("Monthly", 13.0)]
+
+
 def test_codex_window_labels_follow_duration_with_positional_fallback(monkeypatch):
     # Swapped positions: labels must follow limit_window_seconds.
     payload = {"rate_limit": {
@@ -171,6 +180,15 @@ def test_codex_snapshot_exposes_exact_raw_payload_with_one_get(monkeypatch, code
     assert [w.label for w in snapshot.windows] == ["Session", "Weekly"]  # normalized limits unchanged
     # Additive: existing constructor calls stay valid and default to no raw body.
     assert account_usage.AccountUsageSnapshot(provider="anthropic", source="x", fetched_at=snapshot.fetched_at).raw is None
+
+
+def test_codex_snapshot_carries_the_signed_in_account_email(monkeypatch, codex_usage_payload):
+    codex_usage_payload["email"] = "  owner@example.com "
+    snapshot, _calls = _explicit_creds_snapshot(monkeypatch, codex_usage_payload)
+    assert snapshot.account_email == "owner@example.com"
+    codex_usage_payload["email"] = ""
+    snapshot, _calls = _explicit_creds_snapshot(monkeypatch, codex_usage_payload)
+    assert snapshot.account_email is None
 
 
 def test_codex_invalid_payload_fails_closed(monkeypatch):
