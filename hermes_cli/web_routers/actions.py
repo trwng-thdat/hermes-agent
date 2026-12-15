@@ -136,9 +136,46 @@ def _durable_completed_update_action_id(lines: List[str]) -> Optional[str]:
     return completed_action_id if completed_action_id and last_completed > last_start else None
 
 
+def _in_dashboard_container() -> bool:
+    """True when this dashboard runs in its own container next to a separate gateway container
+    (``docker compose`` with ``dashboard`` as the container command). Such a container never
+    registers gateway s6 slots (``container_boot`` skips the reconcile there), so a spawned
+    ``hermes gateway restart`` only fails with "no such gateway 'default'" into the action log."""
+    from hermes_cli.container_boot import _is_dashboard_container, _read_container_argv
+    try:
+        return _is_dashboard_container(_read_container_argv())
+    except Exception:
+        return False
+
+
+def _restart_gateway_over_control_socket() -> Dict[str, Any]:
+    """Restart the gateway of the shared ``HERMES_HOME`` from another container: its control socket
+    sits on the shared volume, and ``pause-for-update`` makes it drain in-flight turns and exit with
+    the service-restart code, which its own supervisor (s6, or Docker's restart policy) relaunches.
+    One multiplexing gateway serves every profile, so this restarts it for all of them."""
+    from gateway.control_socket import pause_gateway_for_update
+    from hermes_constants import get_default_hermes_root
+    ack = pause_gateway_for_update(get_default_hermes_root(), timeout=10.0)
+    if not ack:
+        message = "No gateway answered on the control socket; the gateway container may be down"
+        _record_completed_action("gateway-restart", message, exit_code=1)
+        raise HTTPException(status_code=503, detail=message)
+    _record_completed_action(
+        "gateway-restart",
+        f"Asked gateway pid {ack.get('pid')} to drain and restart over its control socket",
+        exit_code=0,
+    )
+    return {
+        "ok": True, "pid": ack.get("pid"), "name": "gateway-restart", "via": "control-socket",
+        "already_stopping": bool(ack.get("already_stopping")),
+    }
+
+
 @router.post("/api/gateway/restart")
 async def restart_gateway(profile: Optional[str] = None):
     """Kick off a ``hermes gateway restart`` in the background."""
+    if await asyncio.to_thread(_in_dashboard_container):
+        return await asyncio.to_thread(_restart_gateway_over_control_socket)
     with http_failure("Failed to spawn gateway restart", 500, "Failed to restart gateway"):
         proc, _reused = _spawn_gateway_restart(profile)
     return {"ok": True, "pid": proc.pid, "name": "gateway-restart"}

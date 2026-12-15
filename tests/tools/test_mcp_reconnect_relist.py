@@ -235,6 +235,45 @@ class TestRefreshTimeout:
         assert not server._reconnect_event.is_set()
 
 
+class TestDiscoveryTimeout:
+    """The tools/list that a (re)connect runs before serving is bounded: an unanswered one used to
+    wedge the run task forever (keepalive never started, tools stayed hidden until a restart)."""
+
+    @pytest.mark.asyncio
+    async def test_stalled_discovery_raises_and_releases_the_lock(self):
+        async def never_returns(*_args, **_kwargs):
+            await asyncio.Event().wait()
+
+        server = MCPServerTask("jarvisclaw")
+        server._config = {"url": "https://x/mcp"}
+        server.session = SimpleNamespace(list_tools=never_returns)
+        with patch("tools.mcp_tool._TOOLS_LIST_TIMEOUT", 0.05):
+            with pytest.raises(TimeoutError, match="tools/list did not answer"):
+                await server._discover_tools()
+
+        assert server._rpc_lock.locked() is False
+
+    def test_discovery_timeout_is_a_transient_failure(self):
+        from tools.mcp_tool_errors import _classify_mcp_failure
+
+        exc = TimeoutError("MCP server 'jarvisclaw': tools/list did not answer within 60s during discovery")
+        assert _classify_mcp_failure(exc) == "transient"
+
+    @pytest.mark.asyncio
+    async def test_discovery_timeout_after_a_live_session_takes_the_retry_ladder(self):
+        from tools.mcp_tool_server_run import _RetryBudget
+
+        server = MCPServerTask("jarvisclaw")
+        server._config = {"url": "https://x/mcp"}
+        server._ever_connected = True
+        server._backoff_sleep = AsyncMock()
+        keep_running = await server._on_transport_error(TimeoutError("tools/list did not answer"), _RetryBudget())
+
+        assert keep_running is True
+        assert server._reconnect_retries == 1
+        server._backoff_sleep.assert_awaited_once()
+
+
 class TestScheduleRelistIfDue:
     def _server(self, listed_ago: float) -> MCPServerTask:
         server = MCPServerTask("hd")

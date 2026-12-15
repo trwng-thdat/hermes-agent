@@ -617,8 +617,20 @@ class MCPServerTransportMixin:
         else:
             async with self._rpc_lock:
                 self._list_cache_meta = {}
-                self._tools = await _core._paginate_full_list(
-                    self.session.list_tools, "tools", self.name, cache_meta_out=self._list_cache_meta)
+                try:
+                    # Bounded like the dynamic refresh: the SDK swallows a failed read of a JSON
+                    # response (it only logs "Error parsing JSON response"), so an unanswered
+                    # tools/list would wait forever. Discovery runs before the keepalive loop, so
+                    # nothing else would ever notice — the server stayed wedged with its tools
+                    # hidden until the process restarted. A timeout takes the normal transport
+                    # error path instead: backoff, retry, then park + self-probe.
+                    self._tools = await asyncio.wait_for(
+                        _core._paginate_full_list(
+                            self.session.list_tools, "tools", self.name, cache_meta_out=self._list_cache_meta),
+                        timeout=_core._TOOLS_LIST_TIMEOUT)
+                except (asyncio.TimeoutError, TimeoutError):
+                    raise TimeoutError(f"MCP server '{self.name}': tools/list did not answer within "
+                                       f"{_core._TOOLS_LIST_TIMEOUT:.0f}s during discovery") from None
         self._register_discovered_tools_if_needed(previous_tools)
 
     def _register_discovered_tools_if_needed(self, previous_tools: Optional[list] = None) -> None:
