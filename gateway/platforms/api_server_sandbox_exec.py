@@ -55,6 +55,31 @@ def _served_profiles() -> Optional[set]:
         return None
 
 
+def _ensure_mcp_tools(key: str) -> None:
+    """Connect the profile's MCP servers before the script reaches for them, the way a cron job
+    does before each run (``cron.scheduler._init_cron_mcp_tools``). The gateway discovers only at
+    startup, so a server that was not up then never reached this sandbox: its tools were missing
+    from ``hermes_tools`` while cron turns, which discover again, still had them. Idempotent;
+    connected servers short-circuit. Non-fatal: the script then runs with what is registered."""
+    try:
+        from tools.mcp_tool_discovery import discover_mcp_tools
+        discover_mcp_tools()
+    except Exception as exc:
+        logger.warning("sandbox exec for profile %r: MCP discovery failed: %s", key, type(exc).__name__)
+
+
+def _missing_mcp_tools() -> list:
+    """Configured sandbox MCP tools (``code_execution.mcp_tools`` / ``mcp_write_tools``) that the
+    script could not see: unregistered, or a read tool without readOnlyHint."""
+    try:
+        from tools.code_execution_mcp import _configured_names, sandbox_mcp_tools
+        configured = set(_configured_names()) | set(_configured_names("mcp_write_tools"))
+        return sorted(configured - set(sandbox_mcp_tools()))
+    except Exception as exc:
+        logger.warning("sandbox exec: listing missing MCP tools failed: %s", type(exc).__name__)
+        return []
+
+
 def _text(body: dict, key: str) -> str:
     value = body.get(key)
     return value.strip()[:MAX_ID_LEN] if isinstance(value, str) else ""
@@ -104,20 +129,26 @@ async def _handle_sandbox_exec(adapter, request: "web.Request") -> "web.Response
     acting_account_id = _text(body, "acting_account_id")
     key = profile or "default"
 
-    def _run() -> str:
+    def _run() -> tuple:
         from gateway.session_context import clear_session_vars, set_session_vars
         from tools.code_execution_tool import execute_code
         with _profile_lock(key), adapter._profile_scope(profile):
+            _ensure_mcp_tools(key)
+            missing = _missing_mcp_tools()
+            if missing:
+                logger.warning("sandbox exec for profile %r: %d configured MCP tool(s) unavailable: %s",
+                               key, len(missing), ", ".join(missing[:10]))
             tokens = set_session_vars(
                 platform="api_server", user_id=user_id, profile=profile or "",
                 acting_account_id=acting_account_id)
             try:
-                return execute_code(code=code, task_id=f"sandbox-exec:{key}", enabled_tools=_MCP_ONLY, reset=True)
+                raw = execute_code(code=code, task_id=f"sandbox-exec:{key}", enabled_tools=_MCP_ONLY, reset=True)
             finally:
                 clear_session_vars(tokens)
+            return raw, missing
 
     try:
-        raw = await asyncio.get_running_loop().run_in_executor(None, _run)
+        raw, missing = await asyncio.get_running_loop().run_in_executor(None, _run)
     except Exception as exc:
         logger.warning("sandbox exec for profile %r failed: %s", key, type(exc).__name__)
         return _error(500, "sandbox_failed", f"Sandbox run failed: {type(exc).__name__}")
@@ -127,4 +158,6 @@ async def _handle_sandbox_exec(adapter, request: "web.Request") -> "web.Response
         result = {"status": "error", "error": "execute_code returned no JSON", "output": str(raw)[:2000]}
     if not isinstance(result, dict):
         result = {"status": "error", "error": "execute_code returned no object"}
+    if missing:
+        result["mcp_missing"] = missing
     return web.json_response(result)

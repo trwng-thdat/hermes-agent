@@ -24,11 +24,19 @@ def _app(adapter: APIServerAdapter) -> web.Application:
 
 @pytest.fixture
 def calls(monkeypatch):
-    seen = {"exec": [], "scopes": [], "session": []}
+    seen = {"exec": [], "scopes": [], "session": [], "order": [], "missing": []}
 
     def fake_execute_code(code, task_id=None, enabled_tools=None, reset=False):
+        seen["order"].append("exec")
         seen["exec"].append({"code": code, "task_id": task_id, "enabled_tools": enabled_tools, "reset": reset})
         return json.dumps({"status": "success", "output": "Hoàn thành\n", "tool_calls_made": 2})
+
+    def fake_discover_mcp_tools():
+        seen["order"].append("discover")
+        return []
+
+    monkeypatch.setattr("tools.mcp_tool_discovery.discover_mcp_tools", fake_discover_mcp_tools)
+    monkeypatch.setattr(sandbox_exec, "_missing_mcp_tools", lambda: list(seen["missing"]))
 
     def fake_set_session_vars(**kwargs):
         seen["session"].append(kwargs)
@@ -49,6 +57,7 @@ def adapter(monkeypatch, calls):
     @contextmanager
     def scope(profile):
         calls["scopes"].append(profile)
+        calls["order"].append("scope")
         yield
 
     monkeypatch.setattr(adapter, "_profile_scope", scope)
@@ -112,3 +121,42 @@ def test_no_profile_runs_in_the_default_scope(adapter, calls):
     assert status == 200
     assert calls["scopes"] == [None]
     assert calls["exec"][0]["task_id"] == "sandbox-exec:default"
+
+
+def test_connects_the_profile_mcp_servers_before_running(adapter, calls):
+    status, body = _call(adapter, {"code": "print(1)", "profile": "sales"})
+
+    assert status == 200
+    assert calls["order"] == ["scope", "discover", "exec"]
+    assert "mcp_missing" not in body
+
+
+def test_reports_configured_tools_the_sandbox_lacks(adapter, calls):
+    calls["missing"].extend(["mcp__helpdesk__get_crm_deal", "mcp__helpdesk__search_customers"])
+
+    status, body = _call(adapter, {"code": "print(1)", "profile": "sales"})
+
+    assert status == 200
+    assert body["status"] == "success"
+    assert body["mcp_missing"] == ["mcp__helpdesk__get_crm_deal", "mcp__helpdesk__search_customers"]
+
+
+def test_a_failed_discovery_still_runs_the_script(adapter, calls, monkeypatch):
+    def broken():
+        raise RuntimeError("helpdesk unreachable")
+
+    monkeypatch.setattr("tools.mcp_tool_discovery.discover_mcp_tools", broken)
+
+    status, body = _call(adapter, {"code": "print(1)", "profile": "sales"})
+
+    assert status == 200
+    assert body["status"] == "success"
+    assert len(calls["exec"]) == 1
+
+
+def test_missing_tools_compares_config_with_what_the_sandbox_exposes(monkeypatch):
+    lists = {"mcp_tools": ["mcp__helpdesk__get_crm_deal"], "mcp_write_tools": ["mcp__helpdesk__create_crm_deal", "mcp__jarvisclaw__slack_send_message"]}
+    monkeypatch.setattr("tools.code_execution_mcp._configured_names", lambda key="mcp_tools": lists[key])
+    monkeypatch.setattr("tools.code_execution_mcp.sandbox_mcp_tools", lambda: {"mcp__jarvisclaw__slack_send_message": {}})
+
+    assert sandbox_exec._missing_mcp_tools() == ["mcp__helpdesk__create_crm_deal", "mcp__helpdesk__get_crm_deal"]
