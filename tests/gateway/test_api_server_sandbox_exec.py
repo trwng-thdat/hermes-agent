@@ -2,6 +2,8 @@
 
 import asyncio
 import json
+import threading
+import time
 from contextlib import contextmanager
 
 import pytest
@@ -24,19 +26,24 @@ def _app(adapter: APIServerAdapter) -> web.Application:
 
 @pytest.fixture
 def calls(monkeypatch):
-    seen = {"exec": [], "scopes": [], "session": [], "order": [], "missing": []}
+    seen = {"exec": [], "scopes": [], "session": [], "order": [], "missing": [], "discovered": []}
 
     def fake_execute_code(code, task_id=None, enabled_tools=None, reset=False):
         seen["order"].append("exec")
         seen["exec"].append({"code": code, "task_id": task_id, "enabled_tools": enabled_tools, "reset": reset})
         return json.dumps({"status": "success", "output": "Hoàn thành\n", "tool_calls_made": 2})
 
-    def fake_discover_mcp_tools():
+    def fake_discover_mcp_tools(allowed_mcp_names=None):
         seen["order"].append("discover")
+        seen["discovered"].append(allowed_mcp_names)
+        if seen["missing"]:
+            seen["missing"].pop(0)
         return []
 
+    # Each listing returns the head of "missing" (a list per call), so a test can say what
+    # discovery fixed: [[before], [after]].
     monkeypatch.setattr("tools.mcp_tool_discovery.discover_mcp_tools", fake_discover_mcp_tools)
-    monkeypatch.setattr(sandbox_exec, "_missing_mcp_tools", lambda: list(seen["missing"]))
+    monkeypatch.setattr(sandbox_exec, "_missing_mcp_tools", lambda: list(seen["missing"][0]) if seen["missing"] else [])
 
     def fake_set_session_vars(**kwargs):
         seen["session"].append(kwargs)
@@ -123,26 +130,40 @@ def test_no_profile_runs_in_the_default_scope(adapter, calls):
     assert calls["exec"][0]["task_id"] == "sandbox-exec:default"
 
 
-def test_connects_the_profile_mcp_servers_before_running(adapter, calls):
+def test_skips_discovery_when_every_sandbox_tool_is_there(adapter, calls):
+    status, body = _call(adapter, {"code": "print(1)", "profile": "sales"})
+
+    assert status == 200
+    assert calls["order"] == ["scope", "exec"]
+    assert "mcp_missing" not in body
+
+
+def test_connects_only_the_servers_of_missing_tools_before_running(adapter, calls):
+    calls["missing"].extend([["mcp__helpdesk__get_crm_deal", "mcp__helpdesk__create_crm_deal"], []])
+
     status, body = _call(adapter, {"code": "print(1)", "profile": "sales"})
 
     assert status == 200
     assert calls["order"] == ["scope", "discover", "exec"]
+    assert calls["discovered"] == [["helpdesk"]]
     assert "mcp_missing" not in body
 
 
-def test_reports_configured_tools_the_sandbox_lacks(adapter, calls):
-    calls["missing"].extend(["mcp__helpdesk__get_crm_deal", "mcp__helpdesk__search_customers"])
+def test_reports_configured_tools_still_missing_after_discovery(adapter, calls):
+    still = ["mcp__helpdesk__get_crm_deal", "mcp__helpdesk__search_customers"]
+    calls["missing"].extend([still, still])
 
     status, body = _call(adapter, {"code": "print(1)", "profile": "sales"})
 
     assert status == 200
     assert body["status"] == "success"
-    assert body["mcp_missing"] == ["mcp__helpdesk__get_crm_deal", "mcp__helpdesk__search_customers"]
+    assert body["mcp_missing"] == still
 
 
 def test_a_failed_discovery_still_runs_the_script(adapter, calls, monkeypatch):
-    def broken():
+    calls["missing"].append(["mcp__helpdesk__get_crm_deal"])
+
+    def broken(allowed_mcp_names=None):
         raise RuntimeError("helpdesk unreachable")
 
     monkeypatch.setattr("tools.mcp_tool_discovery.discover_mcp_tools", broken)
@@ -151,7 +172,28 @@ def test_a_failed_discovery_still_runs_the_script(adapter, calls, monkeypatch):
 
     assert status == 200
     assert body["status"] == "success"
+    assert body["mcp_missing"] == ["mcp__helpdesk__get_crm_deal"]
     assert len(calls["exec"]) == 1
+
+
+def test_a_hung_discovery_does_not_hold_the_script(adapter, calls, monkeypatch):
+    calls["missing"].append(["mcp__helpdesk__get_crm_deal"])
+    release = threading.Event()
+    monkeypatch.setattr(sandbox_exec, "_DISCOVERY_WAIT_S", 0.2)
+    monkeypatch.setattr("tools.mcp_tool_discovery.discover_mcp_tools", lambda allowed_mcp_names=None: release.wait(5))
+
+    started = time.monotonic()
+    status, body = _call(adapter, {"code": "print(1)", "profile": "sales"})
+    release.set()
+
+    assert status == 200
+    assert time.monotonic() - started < 3
+    assert len(calls["exec"]) == 1
+
+
+def test_server_of_reads_the_mcp_prefix():
+    assert sandbox_exec._server_of("mcp__helpdesk__get_crm_deal") == "helpdesk"
+    assert sandbox_exec._server_of("execute_code") is None
 
 
 def test_missing_tools_compares_config_with_what_the_sandbox_exposes(monkeypatch):

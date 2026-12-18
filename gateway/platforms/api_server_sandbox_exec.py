@@ -12,6 +12,7 @@ refused. The response is ``execute_code``'s JSON result.
 """
 
 import asyncio
+import contextvars
 import json
 import logging
 import threading
@@ -31,6 +32,8 @@ MAX_CODE_BYTES = 90_000
 MAX_ID_LEN = 256
 # A non-empty allow-list naming no sandbox built-in: the script sees only MCP tools.
 _MCP_ONLY = ["execute_code"]
+# Longest a call waits for MCP discovery of the servers its sandbox tools need.
+_DISCOVERY_WAIT_S = 30
 
 # One kernel per profile, reset per call; two steps of one profile never share it at once.
 _PROFILE_LOCKS: Dict[str, threading.Lock] = {}
@@ -55,17 +58,45 @@ def _served_profiles() -> Optional[set]:
         return None
 
 
-def _ensure_mcp_tools(key: str) -> None:
-    """Connect the profile's MCP servers before the script reaches for them, the way a cron job
-    does before each run (``cron.scheduler._init_cron_mcp_tools``). The gateway discovers only at
-    startup, so a server that was not up then never reached this sandbox: its tools were missing
-    from ``hermes_tools`` while cron turns, which discover again, still had them. Idempotent;
-    connected servers short-circuit. Non-fatal: the script then runs with what is registered."""
-    try:
-        from tools.mcp_tool_discovery import discover_mcp_tools
-        discover_mcp_tools()
-    except Exception as exc:
-        logger.warning("sandbox exec for profile %r: MCP discovery failed: %s", key, type(exc).__name__)
+def _server_of(tool_name: str) -> Optional[str]:
+    """``helpdesk`` for ``mcp__helpdesk__get_crm_deal``."""
+    if not tool_name.startswith("mcp__"):
+        return None
+    server = tool_name[len("mcp__"):].split("__", 1)[0]
+    return server or None
+
+
+def _ensure_mcp_tools(key: str, missing: list) -> None:
+    """Connect the MCP servers behind *missing* sandbox tools before the script reaches for them,
+    the way a cron job discovers before each run (``cron.scheduler._init_cron_mcp_tools``). The
+    gateway discovers only at startup, so a server that was not up then never reached this
+    sandbox: its tools were missing from ``hermes_tools`` while cron turns still had them.
+
+    Only the servers the sandbox needs are retried (a broken unrelated server would cost up to
+    its 120 s connect wait on every call), and the wait is bounded: discovery runs on its own
+    thread, in this request's profile scope, and the script goes ahead with what is registered
+    once ``_DISCOVERY_WAIT_S`` passes, so a hung connect never holds the profile lock."""
+    servers = sorted({s for s in (_server_of(n) for n in missing) if s})
+    if not servers:
+        return
+    done = threading.Event()
+
+    def _discover() -> None:
+        try:
+            from tools.mcp_tool_discovery import discover_mcp_tools
+            discover_mcp_tools(allowed_mcp_names=servers)
+        except Exception as exc:
+            logger.warning("sandbox exec for profile %r: MCP discovery failed: %s", key, type(exc).__name__)
+        finally:
+            done.set()
+
+    context = contextvars.copy_context()
+    threading.Thread(target=context.run, args=(_discover,), daemon=True,
+                     name=f"sandbox-exec-discover:{key}").start()
+    if not done.wait(_DISCOVERY_WAIT_S):
+        logger.warning("sandbox exec for profile %r: MCP discovery of %s still running after %ss; "
+                       "running the script with the tools registered now", key, ", ".join(servers),
+                       _DISCOVERY_WAIT_S)
 
 
 def _missing_mcp_tools() -> list:
@@ -133,8 +164,10 @@ async def _handle_sandbox_exec(adapter, request: "web.Request") -> "web.Response
         from gateway.session_context import clear_session_vars, set_session_vars
         from tools.code_execution_tool import execute_code
         with _profile_lock(key), adapter._profile_scope(profile):
-            _ensure_mcp_tools(key)
             missing = _missing_mcp_tools()
+            if missing:
+                _ensure_mcp_tools(key, missing)
+                missing = _missing_mcp_tools()
             if missing:
                 logger.warning("sandbox exec for profile %r: %d configured MCP tool(s) unavailable: %s",
                                key, len(missing), ", ".join(missing[:10]))
