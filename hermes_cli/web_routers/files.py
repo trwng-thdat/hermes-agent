@@ -25,9 +25,10 @@ from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse
 
 from hermes_cli._subprocess_compat import windows_hide_flags
+from hermes_cli.markdown_links import collect_markdown_links
 from hermes_cli.web_deps import late
 from hermes_cli.web_server_files import (
-    _fs_path, _managed_file_entry, _managed_response_meta, _resolve_managed_path,
+    _fs_path, _managed_file_entry, _managed_response_meta, _path_is_under, _resolve_managed_path,
 )
 from hermes_cli.web_models import (
     ChatImageUpload, FsWriteText, ManagedDirectoryCreate, ManagedFileDelete, ManagedFileUpload,
@@ -385,6 +386,38 @@ async def list_managed_files(request: Request, path: Optional[str] = None):
     if target.parent != target and (locked_root is None or target != locked_root):
         parent = str(target.parent)
     return {"path": display_path, "parent": parent, "entries": entries, **_managed_response_meta(policy)}
+
+
+@router.get("/api/files/markdown-links")
+async def list_markdown_links(request: Request, path: str, exclude_dirs: Optional[str] = None):
+    """Type, title and outgoing wikilinks of every markdown page under ``path``.
+
+    A folder that does not exist yet answers with no pages, so a 404 from this
+    route only ever means the route itself is missing (an older image).
+    """
+    try:
+        policy, target, display_path = _resolve_managed_path(path, request)
+    except HTTPException as exc:
+        if exc.status_code != 404:
+            raise
+        return {"path": path, "pages": [], "unreadable": 0}
+    if not target.is_dir():
+        raise HTTPException(status_code=400, detail="Path is not a directory")
+
+    root = policy.locked_root
+
+    def allowed(candidate: Path) -> bool:
+        try:
+            resolved = candidate.resolve()
+        except (OSError, RuntimeError):
+            return False
+        if _is_sensitive_path(candidate) or _is_sensitive_path(resolved):
+            return False
+        return root is None or _path_is_under(root, resolved)
+
+    skipped = frozenset(name.strip() for name in (exclude_dirs or "").split(",") if name.strip())
+    digest = await asyncio.to_thread(collect_markdown_links, target, exclude_dirs=skipped, allowed=allowed)
+    return {"path": display_path, **digest}
 
 
 def _managed_readable_file(request: Request, path: str) -> tuple[Any, Path, str, int, str]:

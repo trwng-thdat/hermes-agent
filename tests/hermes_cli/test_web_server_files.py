@@ -439,3 +439,105 @@ def test_git_branch_decodes_utf8_under_a_gbk_default_codec(tmp_path, monkeypatch
     monkeypatch.setattr(subprocess, "_text_encoding", lambda: "gbk")
 
     assert _rt_files._fs_git_branch(str(tmp_path)) == branch
+
+
+def _write_page(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+def test_markdown_links_returns_type_title_and_links_without_page_text(forced_files_client):
+    client, root = forced_files_client
+    wiki = root / "brain" / "wiki"
+    _write_page(
+        wiki / "org" / "acme.md",
+        '---\ntype: entity-org\ntitle: "Công ty Acme"\nsummary: secret body\n---\n'
+        "Xem [[Hợp đồng 2024|hợp đồng]] và [[other#phần 1]], lại [[other]].\n",
+    )
+    _write_page(wiki / "org" / "other.md", "No frontmatter here.\n")
+    _write_page(wiki / "_archive" / "old.md", "---\ntype: source\n---\n[[acme]]\n")
+    _write_page(wiki / "notes.txt", "[[acme]]")
+    (wiki / "org" / ".env").write_text("SECRET=1")
+
+    res = client.get(
+        "/api/files/markdown-links",
+        params={"path": str(wiki), "exclude_dirs": "_archive"},
+    )
+
+    assert res.status_code == 200
+    body = res.json()
+    assert body["unreadable"] == 0
+    resolved = wiki.resolve()
+    assert body["pages"] == [
+        {
+            "path": str(resolved / "org" / "acme.md"),
+            "type": "entity-org",
+            "title": "Công ty Acme",
+            "links": ["Hợp đồng 2024", "other"],
+        },
+        {"path": str(resolved / "org" / "other.md"), "type": None, "title": None, "links": []},
+    ]
+    assert "secret body" not in res.text
+
+
+def test_markdown_links_of_a_missing_folder_is_empty_not_a_404(forced_files_client):
+    client, root = forced_files_client
+    root.mkdir(parents=True, exist_ok=True)
+
+    res = client.get("/api/files/markdown-links", params={"path": str(root / "brain" / "wiki")})
+
+    assert res.status_code == 200
+    assert res.json()["pages"] == []
+
+
+def test_markdown_links_rejects_paths_outside_the_root_and_skips_escaping_symlinks(forced_files_client, tmp_path):
+    client, root = forced_files_client
+    wiki = root / "wiki"
+    _write_page(wiki / "inside.md", "[[a]]")
+    outside = tmp_path / "outside"
+    _write_page(outside / "leak.md", "[[b]]")
+    (wiki / "leak.md").symlink_to(outside / "leak.md")
+
+    escaped = client.get("/api/files/markdown-links", params={"path": str(outside)})
+    listed = client.get("/api/files/markdown-links", params={"path": str(wiki)})
+
+    assert escaped.status_code == 403
+    assert [page["path"] for page in listed.json()["pages"]] == [str(wiki.resolve() / "inside.md")]
+
+
+def test_markdown_links_does_not_read_a_sensitive_file_through_a_symlinked_page(forced_files_client):
+    client, root = forced_files_client
+    wiki = root / "wiki"
+    _write_page(wiki / "inside.md", "[[a]]")
+    (root / ".env").write_text("---\ntitle: SECRET_VALUE\n---\n[[TOKEN]]\n")
+    (wiki / "leak.md").symlink_to(root / ".env")
+
+    res = client.get("/api/files/markdown-links", params={"path": str(wiki)})
+
+    assert [page["path"] for page in res.json()["pages"]] == [str(wiki.resolve() / "inside.md")]
+    assert "SECRET_VALUE" not in res.text and "TOKEN" not in res.text
+
+
+@pytest.mark.skipif(not hasattr(__import__("os"), "mkfifo"), reason="needs a FIFO")
+def test_markdown_links_counts_what_it_left_out_and_stays_fast_on_unclosed_links(tmp_path):
+    import os
+    import time
+
+    from hermes_cli.markdown_links import collect_markdown_links, page_links
+
+    _write_page(tmp_path / "a" / "one.md", "[[x]]")
+    _write_page(tmp_path / "b" / "two.md", "[[y]]")
+    os.mkfifo(tmp_path / "a" / "pipe.md")
+
+    everything = collect_markdown_links(tmp_path, exclude_dirs=frozenset(), allowed=lambda _p: True)
+    out_of_time = collect_markdown_links(
+        tmp_path, exclude_dirs=frozenset(), allowed=lambda _p: True, budget_seconds=-1.0
+    )
+    started = time.monotonic()
+    hostile = page_links("[[a" * 100_000 + "[[a|" * 100_000)
+
+    assert [page["links"] for page in everything["pages"]] == [["x"], ["y"]]
+    assert everything["unreadable"] == 1
+    assert out_of_time == {"pages": [], "unreadable": 1}
+    assert hostile["links"] == []
+    assert time.monotonic() - started < 5
