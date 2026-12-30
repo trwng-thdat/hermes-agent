@@ -3,14 +3,15 @@
 Claw reads ``/api/cron/jobs?profile=all`` across a long, lossy link. The list
 carries every job's full prompt, so it runs to hundreds of KB, and on that link
 it did not finish inside Claw's 15 s fetch budget. JSON compresses roughly ten
-to one, which brings it well under. Only the listed prefixes are compressed, so
-file downloads, the PTY and websocket routes are left as they were.
+to one, which brings it well under. The markdown link digest of a large wiki is
+the same kind of payload. Only the listed prefixes are compressed, so file
+downloads, the PTY and websocket routes are left as they were.
 """
 
 from starlette.middleware.gzip import GZipMiddleware
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-GZIP_PATH_PREFIXES = ("/api/cron/",)
+GZIP_PATH_PREFIXES = ("/api/cron/", "/api/files/markdown-links")
 GZIP_MINIMUM_SIZE = 1024
 
 
